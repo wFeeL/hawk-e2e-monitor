@@ -1,5 +1,5 @@
-import { performance } from 'node:perf_hooks';
 import { setTimeout as delay } from 'node:timers/promises';
+import { MAX_TIMER_DELAY_MS } from './units.js';
 
 /** Time source and sleeper, passed as a parameter so tests need no real waiting. */
 export interface Clock {
@@ -27,7 +27,21 @@ export const systemClock: Clock = {
   monotonicMs: () => performance.now(),
   wallTime: () => new Date(),
   sleep: async (ms, signal) => {
-    await delay(ms, undefined, signal ? { signal } : undefined);
+    const options = signal === undefined ? undefined : { signal };
+
+    if (ms <= MAX_TIMER_DELAY_MS || !Number.isFinite(ms)) {
+      await delay(ms, undefined, options);
+
+      return;
+    }
+
+    const deadline = performance.now() + ms;
+    let remaining = ms;
+
+    while (remaining > 0) {
+      await delay(Math.min(remaining, MAX_TIMER_DELAY_MS), undefined, options);
+      remaining = deadline - performance.now();
+    }
   },
 };
 

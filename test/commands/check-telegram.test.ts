@@ -180,13 +180,16 @@ describe('runCheckCommand with telegram-delivery', () => {
     }
   });
 
-  it('a check that creates the rule records the change under the Telegram key only, and says the notification was not checked', async () => {
-    const { code, stderr } = await run({ preProvision: false });
+  it('reports the warmup skip as unsuccessful and records the change under the Telegram key', async () => {
+    const { code, stdout, stderr } = await run({ preProvision: false });
+    const result = JSON.parse(stdout) as RunResult;
 
-    expect(code, stderr).toBe(0);
+    expect(code, stderr).toBe(1);
     expect(Number.isNaN(Date.parse(stored(TELEGRAM_MATCH_CHANGED_KEY) ?? ''))).toBe(false);
     expect(stored(MATCH_CHANGED_KEY)).toBeUndefined();
-    expect(stderr).toContain('notification not checked: rule cache warmup');
+    expect(stderr).toContain('skipped: rule cache warmup');
+    expect(result.stages.find(stage => stage.name === 'notification_formed')).toMatchObject({ status: 'skipped',
+      details: { reason: 'rule_cache_warmup' } });
   });
 
   it('a check right after a change of rule T waits out the warmup and then checks', async () => {

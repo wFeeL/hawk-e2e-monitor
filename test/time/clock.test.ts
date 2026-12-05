@@ -1,8 +1,42 @@
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 import { systemClock, timeoutSignal } from '../../src/time/clock.js';
 import { createFakeClock } from '../support/fake-clock.js';
 
 describe('systemClock', () => {
+  it('waits past the native timer limit in abortable chunks', async () => {
+    vi.useFakeTimers({ fakeNodeBuiltins: true });
+
+    try {
+      const max = 2_147_483_647;
+      const controller = new AbortController();
+      const sleeping = systemClock.sleep(max + 100, controller.signal);
+      const outcome = sleeping.then(() => 'resolved', (error: unknown) => error);
+      let completed = false;
+
+      void outcome.then(() => {
+        completed = true;
+      });
+
+      await vi.advanceTimersByTimeAsync(max);
+      expect(completed).toBe(false);
+      await vi.advanceTimersByTimeAsync(99);
+      expect(completed).toBe(false);
+      await vi.advanceTimersByTimeAsync(1);
+      expect(await outcome).toBe('resolved');
+
+      const abort = new AbortController();
+      const pending = systemClock.sleep(max + 100, abort.signal);
+      const rejected = expect(pending).rejects.toMatchObject({ name: 'AbortError' });
+
+      await vi.advanceTimersByTimeAsync(max);
+      abort.abort();
+      await rejected;
+      expect(vi.getTimerCount()).toBe(0);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
   it('sleep resolves', async () => {
     const before = systemClock.monotonicMs();
 

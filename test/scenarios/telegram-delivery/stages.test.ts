@@ -1,7 +1,7 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { sendProbe } from '../../../src/clients/codex-notify.js';
 import { createTelegramClient } from '../../../src/clients/telegram.js';
-import { runStage } from '../../../src/engine/stages.js';
+import { RUN_CANCELLED, runStage } from '../../../src/engine/stages.js';
 import type { StageResult } from '../../../src/engine/result.js';
 import type { StageSpec } from '../../../src/engine/stages.js';
 import { CheckError } from '../../../src/errors/taxonomy.js';
@@ -100,6 +100,7 @@ async function world(options: WorldOptions = {}): Promise<World> {
       unmatched: 0 } };
 
   context.state.acceptedAtMs = clock.monotonicMs();
+  context.state.sendStartedAtMs = clock.monotonicMs();
 
   return { context,
     telegram,
@@ -296,8 +297,59 @@ describe('telegramReadyStage', () => {
   });
 });
 
+/**
+ * Makes the run ready for the probe: the webhook of rule T arrived and was fine, and the message of Hawk was not found.
+ * @param context Context of the run.
+ */
+function readyForProbe(context: TelegramContext): void {
+  context.state.sendOutcome = { kind: 'accepted',
+    attempts: 1 };
+  context.telegram.formedOk = true;
+  context.telegram.found = false;
+  context.telegram.lastReadOk = true;
+  context.notification.arrivals = { webhook: [],
+    loop: [],
+    threshold: [],
+    telegram: [{ channel: 'telegram',
+      atMs: 1,
+      headers: {},
+      rawBody: '{}' }],
+    unmatched: 0 };
+}
+
 describe('telegramDeliveredStage', () => {
-  it('finds the message of the run, with its latency from the accept', async () => {
+  it.each([999, 1000, 1200])('accepts a Telegram message after an empty read only before the deadline (%i ms)', async (atMs) => {
+    const clock = createFakeClock();
+    const { context } = await world({ clock,
+      env: { TELEGRAM_DELIVERY_TIMEOUT_MS: '1000' } });
+
+    vi.spyOn(context.telegramClient, 'getUpdates')
+      .mockResolvedValueOnce({ nextOffset: 0,
+        messages: [] })
+      .mockImplementationOnce(async () => {
+        await clock.sleep(atMs - clock.monotonicMs());
+
+        return { nextOffset: 2,
+          messages: [{ updateId: 1,
+            chatId: -1001,
+            chatType: 'supergroup',
+            fromUsername: 'codex_bot',
+            fromIsBot: true,
+            text: hawkText(context),
+            date: 0 }] };
+      });
+
+    const running = run(telegramDeliveredStage(STAGE_MS), context);
+
+    await clock.advance(atMs);
+
+    const result = await running;
+
+    expect(result.status).toBe(atMs === 999 ? 'ok' : 'failed');
+    expect(clock.pending()).toBe(0);
+  });
+
+  it('finds the message of the run, with its latency from the send start', async () => {
     const { context, telegram } = await world();
     const running = run(telegramDeliveredStage(STAGE_MS), context);
 
@@ -312,6 +364,31 @@ describe('telegramDeliveredStage', () => {
       lastReadOk: true,
       unmatched: 0 });
     expect(context.telegram.latencyMs).toBeGreaterThanOrEqual(20);
+  });
+
+  it('excludes the ACK as the origin of chat latency', async () => {
+    const clock = createFakeClock();
+    const { context, telegram } = await world({ clock });
+
+    await clock.advance(100);
+    context.state.acceptedAtMs = 100;
+    await clock.advance(50);
+    pushHawk(telegram, hawkText(context));
+
+    expect(await run(telegramDeliveredStage(STAGE_MS), context)).toMatchObject({ status: 'ok',
+      details: { latencyMs: 150 } });
+  });
+
+  it('confirms delivery with no latency when the send start is missing', async () => {
+    const { context, telegram } = await world();
+
+    delete context.state.sendStartedAtMs;
+    pushHawk(telegram, hawkText(context));
+
+    const result = await run(telegramDeliveredStage(STAGE_MS), context);
+
+    expect(result.status).toBe('ok');
+    expect(result.details?.latencyMs).toBeUndefined();
   });
 
   it('counts the message of an older run in unmatched, does not stop on it, and does not read it again', async () => {
@@ -494,49 +571,155 @@ describe('telegramDeliveredStage', () => {
 
   it('a read cut by the abort of the stage is not a failed read', async () => {
     const clock = createFakeClock();
-    const { context, telegram } = await world({ clock });
+    const { context } = await world({ clock });
+    const updates = vi.spyOn(context.telegramClient, 'getUpdates')
+      .mockResolvedValueOnce({ nextOffset: 0,
+        messages: [] })
+      .mockImplementationOnce(async (_offset, _timeoutS, signal) => {
+        await clock.sleep(3000, signal);
 
-    telegram.knobs.delayMs = 200;
+        throw new CheckError('telegram_api_unavailable', { status: 500 });
+      });
 
     // The stage limit is short, so its abort cuts the read that is in flight.
     const running = run(telegramDeliveredStage(2000), context);
 
-    await realPause(260);
-    await vi.waitFor(() => {
-      expect(telegram.requests.length).toBeGreaterThan(1);
-    });
-    await clock.advance(2500);
+    await clock.advance(2000);
 
     expect(await running).toMatchObject({ status: 'failed',
       errorClass: 'telegram_not_delivered',
       details: { lastReadOk: true } });
+    expect(updates).toHaveBeenCalledTimes(2);
+    expect(clock.pending()).toBe(0);
   });
 
-  it('a read that stalls and then fails with a 500 after the deadline is a failed read, not the probe path', async () => {
+  it('cancels the in-flight read when the run is cancelled', async () => {
     const clock = createFakeClock();
-    const { context, telegram } = await world({ clock });
+    const { context } = await world({ clock });
+    const controller = new AbortController();
+    const updates = vi.spyOn(context.telegramClient, 'getUpdates').mockImplementationOnce(async (_offset, _timeoutS, signal) => {
+      await clock.sleep(3000, signal);
 
-    telegram.knobs.delayMs = 200;
-
-    const running = run(telegramDeliveredStage(150_000), context);
-
-    await vi.waitFor(() => {
-      expect(telegram.requests.length).toBeGreaterThan(0);
+      throw new CheckError('telegram_api_unavailable', { status: 500 });
     });
-    // The first read ends well; the next one stalls, the deadline passes, and then it fails.
-    await realPause(260);
-    telegram.knobs.status = { getUpdates: 500 };
-    await vi.waitFor(() => {
-      expect(telegram.requests.length).toBeGreaterThan(1);
-    });
-    await clock.advance(121_000);
+    const running = runStage(telegramDeliveredStage(STAGE_MS), context, { clock,
+      runSignal: controller.signal });
+
+    await clock.advance(20);
+    controller.abort(RUN_CANCELLED);
+
+    expect(await running).toMatchObject({ status: 'failed',
+      errorClass: 'run_timeout',
+      durationMs: 20 });
+    expect(updates.mock.calls[0]?.[2].aborted).toBe(true);
+    expect(clock.pending()).toBe(0);
+  });
+
+  it('aborts an in-flight long poll at the deadline and retains the preceding empty answer', async () => {
+    const clock = createFakeClock();
+    const { context } = await world({ clock,
+      env: { TELEGRAM_DELIVERY_TIMEOUT_MS: '2500' } });
+
+    const updates = vi.spyOn(context.telegramClient, 'getUpdates')
+      .mockResolvedValueOnce({ nextOffset: 0,
+        messages: [] })
+      .mockImplementationOnce(async (_offset, _timeoutS, signal) => {
+        try {
+          await clock.sleep(3000, signal);
+        } catch {
+          throw new CheckError('telegram_api_unavailable', { detail: 'request aborted' });
+        }
+
+        throw new CheckError('telegram_api_unavailable', { status: 500 });
+      });
+
+    const running = run(telegramDeliveredStage(STAGE_MS), context);
+
+    await clock.advance(3000);
 
     const result = await running;
 
     expect(result).toMatchObject({ status: 'failed',
-      errorClass: 'telegram_api_unavailable',
-      details: { lastReadOk: false } });
-    expect(context.telegram.lastReadOk).toBe(false);
+      durationMs: 2500,
+      errorClass: 'telegram_not_delivered',
+      details: { lastReadOk: true } });
+    expect(updates).toHaveBeenNthCalledWith(2, 0, 2, expect.any(AbortSignal));
+    expect(clock.pending()).toBe(0);
+  });
+
+  it('distinguishes a healthy empty chat from Bot API failure when the long poll would use the whole delivery window', async () => {
+    const clock = createFakeClock();
+    const { context } = await world({ clock,
+      env: { TELEGRAM_DELIVERY_TIMEOUT_MS: '1001',
+        TELEGRAM_PROBE_TIMEOUT_MS: '1001' } });
+    let directMessage: string | undefined;
+
+    readyForProbe(context);
+    delete context.telegram.lastReadOk;
+    delete context.telegram.found;
+    context.sendProbe = async (_url, text) => {
+      directMessage = text;
+
+      return Promise.resolve();
+    };
+
+    const updates = vi.spyOn(context.telegramClient, 'getUpdates').mockImplementation(async (offset, timeoutS, signal) => {
+      const text = directMessage;
+
+      await clock.sleep(20 + (text === undefined ? timeoutS * 1000 : 0), signal);
+
+      return text === undefined
+        ? { nextOffset: offset,
+            messages: [] }
+        : { nextOffset: offset + 1,
+            messages: [{ updateId: offset,
+              chatId: -1001,
+              chatType: 'supergroup',
+              fromUsername: 'codex_bot',
+              fromIsBot: true,
+              text,
+              date: 0 }] };
+    });
+
+    const watching = run(telegramDeliveredStage(STAGE_MS), context);
+
+    await clock.advance(1001);
+
+    expect(await watching).toMatchObject({ status: 'failed',
+      errorClass: 'telegram_not_delivered',
+      details: { lastReadOk: true } });
+    expect(updates).toHaveBeenNthCalledWith(1, 0, 0, expect.any(AbortSignal));
+    expect(updates).toHaveBeenNthCalledWith(2, 0, 0, expect.any(AbortSignal));
+
+    const probing = run(telegramProbeStage(STAGE_MS), context);
+
+    await clock.advance(20);
+
+    expect(await probing).toMatchObject({ status: 'ok',
+      details: { arrivedMs: 20 } });
+    expect(clock.pending()).toBe(0);
+  });
+
+  it('paces reads when Telegram returns empty responses immediately', async () => {
+    const clock = createFakeClock();
+    const { context } = await world({ clock,
+      env: { TELEGRAM_DELIVERY_TIMEOUT_MS: '2250' } });
+    const updates = vi.spyOn(context.telegramClient, 'getUpdates').mockImplementation(async (offset, _timeoutS, signal) => {
+      await clock.sleep(20, signal);
+
+      return { nextOffset: offset,
+        messages: [] };
+    });
+    const watching = run(telegramDeliveredStage(STAGE_MS), context);
+
+    await clock.advance(2250);
+
+    expect(await watching).toMatchObject({ status: 'failed',
+      errorClass: 'telegram_not_delivered' });
+    expect(updates.mock.calls.length).toBeLessThanOrEqual(23);
+    expect(updates.mock.calls.some(([, timeoutS]) => timeoutS > 0)).toBe(true);
+    expect(updates.mock.calls.at(-1)?.[1]).toBe(0);
+    expect(clock.pending()).toBe(0);
   });
 
   it('a 409 in the middle of the wait ends the stage at once with telegram_conflict', async () => {
@@ -591,27 +774,40 @@ describe('telegramDeliveredStage', () => {
   });
 });
 
-/**
- * Makes the run ready for the probe: the webhook of rule T arrived and was fine, and the message of Hawk was not found.
- * @param context Context of the run.
- */
-function readyForProbe(context: TelegramContext): void {
-  context.state.sendOutcome = { kind: 'accepted',
-    attempts: 1 };
-  context.telegram.formedOk = true;
-  context.telegram.found = false;
-  context.telegram.lastReadOk = true;
-  context.notification.arrivals = { webhook: [],
-    loop: [],
-    threshold: [],
-    telegram: [{ channel: 'telegram',
-      atMs: 1,
-      headers: {},
-      rawBody: '{}' }],
-    unmatched: 0 };
-}
-
 describe('telegramProbeStage', () => {
+  it.each([999, 1000, 1200])('accepts a probe after an empty read only before its deadline (%i ms)', async (atMs) => {
+    const clock = createFakeClock();
+    const { context } = await world({ clock,
+      env: { TELEGRAM_PROBE_TIMEOUT_MS: '1000' } });
+
+    readyForProbe(context);
+
+    vi.spyOn(context.telegramClient, 'getUpdates')
+      .mockResolvedValueOnce({ nextOffset: 0,
+        messages: [] })
+      .mockImplementationOnce(async () => {
+        await clock.sleep(atMs - clock.monotonicMs());
+
+        return { nextOffset: 2,
+          messages: [{ updateId: 1,
+            chatId: -1001,
+            chatType: 'supergroup',
+            fromUsername: 'codex_bot',
+            fromIsBot: true,
+            text: probeText(context),
+            date: 0 }] };
+      });
+
+    const running = run(telegramProbeStage(STAGE_MS), { ...context,
+      sendProbe: async () => Promise.resolve() });
+
+    await clock.advance(atMs);
+
+    expect((await running).status).toBe(atMs === 999 ? 'ok' : 'failed');
+    expect(context.telegram.probe?.arrivedMs).toBe(atMs === 999 ? 999 : undefined);
+    expect(clock.pending()).toBe(0);
+  });
+
   it('is skipped unless the notification was formed, the chat was read well and nothing came', async () => {
     const cases: Array<[string, (context: TelegramContext) => void]> = [
       ['message found', (context) => {

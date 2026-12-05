@@ -124,24 +124,24 @@ export interface RunEvent {
 export interface RunNotification {
   /** The webhook notification. */
   webhook?: {
-    /** Time from the collector's answer to the first webhook POST. */
+    /** Time from the event send start to the first webhook POST. */
     latencyMs: number;
     /** Id of the event named in the webhook, when the body had one. */
     eventId?: string;
   };
   /** The loop notification. */
   loop?: {
-    /** Time from the collector's answer to the first loop POST. */
+    /** Time from the event send start to the first loop POST. */
     latencyMs: number;
   };
   /** The threshold notification, which the repeated event triggers. */
   threshold?: {
-    /** Time from the collector's answer to the repeat to the threshold POST. */
+    /** Time from the repeated event send start to the threshold POST. */
     latencyMs: number;
   };
   /** The webhook of the Telegram rule. */
   telegram?: {
-    /** Time from the collector's answer to the first POST. */
+    /** Time from the event send start to the first POST. */
     latencyMs: number;
   };
   /** POSTs with a valid secret but no run id of this run. */
@@ -160,7 +160,7 @@ export interface RunProvisioning {
 
 /** What the run learned from the chat of the `telegram-delivery` scenario. */
 export interface RunTelegram {
-  /** Time from the collector's answer to the message of Hawk in the chat. */
+  /** Time from the event send start to the message of Hawk in the chat. */
   latencyMs?: number;
   /** Messages of the chat that were not the one awaited. */
   unmatched: number;
@@ -170,7 +170,7 @@ export interface RunTelegram {
     sentAt: string;
     /** Time from the send to the arrival of the probe in the chat. */
     arrivedMs?: number;
-    /** Time from the collector's answer to a message of Hawk that came while the probe was awaited. */
+    /** Time from the event send start to a message of Hawk that came while the probe was awaited. */
     lateHawkMessageMs?: number;
   };
 }

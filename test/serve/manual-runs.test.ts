@@ -15,7 +15,7 @@ import { testConfig } from '../support/config.js';
 import { createFakeClock } from '../support/fake-clock.js';
 import type { FakeClock } from '../support/fake-clock.js';
 import { memoryLogger } from '../support/logger.js';
-import { runResultFixture } from '../support/run-result.js';
+import { runResultFixture, stageFixture } from '../support/run-result.js';
 
 const SEND = 'send-and-receive-event';
 const NOTIFY = 'check-notification';
@@ -255,16 +255,64 @@ describe('POST /runs/<scenario>: accepted', () => {
 
     const stored = history.get('raaaaaaaaaaaaaaaa');
 
-    scheduler.finish(stored ?? ({} as RunRow));
+    if (stored === undefined) {
+      throw new Error('Expected the run in storage');
+    }
+
+    const { result: _result, ...completed } = stored;
+
+    scheduler.finish({ ...completed,
+      id: 0 });
 
     const response = await pending;
     const body = await response.json() as RunWithResult;
 
     expect(response.status).toBe(200);
-    expect(body).toMatchObject({ runId: 'raaaaaaaaaaaaaaaa',
+    expect(body).toMatchObject({ id: 1,
+      runId: 'raaaaaaaaaaaaaaaa',
       trigger: 'manual',
       status: 'ok' });
     expect(body.result?.runId).toBe('raaaaaaaaaaaaaaaa');
+  });
+
+  it.each(['still reports running', 'throws on reads'])('returns the completed run when SQLite %s', async (failure) => {
+    const { post, history, scheduler } = await rig();
+    const start = { runId: 'raaaaaaaaaaaaaaaa',
+      scenario: SEND,
+      sequence: 1,
+      trigger: 'manual',
+      startedAt: '2026-03-10T10:00:00.000Z' } as const;
+
+    history.startRun(start);
+
+    const pending = post(`/runs/${SEND}?wait=true`);
+
+    await vi.waitFor(() => {
+      expect(scheduler.runNow).toHaveBeenCalled();
+    });
+
+    if (failure === 'throws on reads') {
+      history.close();
+    }
+
+    const result = runResultFixture({ runId: start.runId,
+      status: 'failed',
+      failedStage: 'event_visible',
+      errorClass: 'event_not_found',
+      stages: [stageFixture('event_visible', 'failed', 22, { errorClass: 'event_not_found' })] });
+
+    scheduler.finish(rowOf(start, outcomeOf(result, { loopEnabled: false })));
+
+    const response = await pending;
+
+    expect(response.status).toBe(200);
+    expect(await response.json()).toMatchObject({ runId: start.runId,
+      status: 'failed',
+      failedStage: 'event_visible',
+      errorClass: 'event_not_found',
+      stages: [{ name: 'event_visible',
+        status: 'failed',
+        errorClass: 'event_not_found' }] });
   });
 
   it('with ?wait=true answers with the result of a row built in memory when the history has none', async () => {

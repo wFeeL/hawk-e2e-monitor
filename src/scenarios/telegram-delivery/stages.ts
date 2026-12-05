@@ -4,12 +4,14 @@ import type { StageDetails } from '../../engine/result.js';
 import type { StageOutcome, StageSpec } from '../../engine/stages.js';
 import { CheckError, isCheckError } from '../../errors/taxonomy.js';
 import type { ErrorClass } from '../../errors/taxonomy.js';
+import { timeoutSignal } from '../../time/clock.js';
 import { formatDuration } from '../../time/format.js';
 import { MS_PER_SECOND } from '../../time/units.js';
 import { checkWebhook, probeAfterEmptyWait, tunnelReconnect } from '../check-notification/stages.js';
 import type { NotificationContext } from '../check-notification/stages.js';
 
 const LONG_POLL_MAX_S = 10;
+const EMPTY_POLL_INTERVAL_MS = 100;
 const MARKDOWN_ESCAPES = /\\([_*`[])/gu;
 const ADMIN_STATUSES: readonly string[] = ['administrator', 'creator'];
 // Reasons that end a stage at once: waiting longer cannot help.
@@ -21,7 +23,7 @@ export interface ProbeState {
   sentAt: string;
   /** Time from the send to the arrival of the probe in the chat. */
   arrivedMs?: number;
-  /** Time from the collector's answer to a message of Hawk that came while the probe was awaited. */
+  /** Time from the event send start to a message of Hawk that came while the probe was awaited. */
   lateHawkMessageMs?: number;
   /** Whether the last read of the probe wait worked. */
   readsOk?: boolean;
@@ -37,7 +39,7 @@ export interface TelegramState {
   found?: boolean;
   /** Whether the last read of `telegram_delivered` worked. */
   lastReadOk?: boolean;
-  /** Time from the collector's answer to the message of Hawk. */
+  /** Time from the event send start to the message of Hawk. */
   latencyMs?: number;
   /** Reads that got an answer. */
   polls: number;
@@ -187,7 +189,7 @@ async function pauseBefore(context: TelegramContext, ms: number, deadlineMs: num
 
 /**
  * Reads the chat until `done` says so or the deadline comes, moving the offset past everything it reads.
- * A read that fails because the stage was aborted was cut, and does not count as failed; any other failure does, whenever it comes.
+ * A read cut by the deadline or cancellation does not change the diagnosis from completed reads.
  * @param context Context with the client, the clock and the state.
  * @param signal Ends the wait.
  * @param deadlineMs Monotonic time the wait ends at.
@@ -198,70 +200,82 @@ async function pauseBefore(context: TelegramContext, ms: number, deadlineMs: num
  */
 async function watch(context: TelegramContext, signal: AbortSignal, deadlineMs: number, onMessage: (message: TelegramMessage, atMs: number) => boolean, done: () => boolean): Promise<Watched> {
   const { clock, config, telegram, telegramClient } = context;
+  const deadline = timeoutSignal(clock, Math.max(0, deadlineMs - clock.monotonicMs()));
+  const readSignal = AbortSignal.any([signal, deadline.signal]);
   const watched: Watched = {};
 
-  while (!signal.aborted && !done()) {
-    const leftMs = deadlineMs - clock.monotonicMs();
+  try {
+    while (!readSignal.aborted && !done()) {
+      const readStartedMs = clock.monotonicMs();
+      const leftMs = deadlineMs - readStartedMs;
 
-    if (leftMs <= 0) {
-      break;
-    }
-
-    const timeoutS = Math.min(LONG_POLL_MAX_S, Math.ceil(leftMs / MS_PER_SECOND));
-    let pauseMs = config.httpTimeoutMs;
-    let read;
-
-    try {
-      read = await telegramClient.getUpdates(telegram.offset, timeoutS, signal);
-    } catch (error) {
-      if (!isCheckError(error)) {
-        throw error;
-      }
-
-      if (ENDING_CLASSES.includes(error.errorClass)) {
-        throw error;
-      }
-
-      // Only the abort of the stage cuts a read; a failure that comes after the soft deadline is still a failed read.
-      if (signal.aborted) {
+      if (leftMs <= 0) {
         break;
       }
 
-      watched.lastReadOk = false;
-      watched.lastError = error;
+      // Reserve HTTP time until the chat has answered successfully.
+      const pollBudgetMs = watched.lastReadOk === true ? leftMs : leftMs - config.httpTimeoutMs;
+      const timeoutS = Math.min(LONG_POLL_MAX_S, Math.max(0, Math.floor(pollBudgetMs / MS_PER_SECOND)));
+      let read;
 
-      if (!await pauseBefore(context, pauseMs, deadlineMs, signal)) {
+      try {
+        read = await telegramClient.getUpdates(telegram.offset, timeoutS, readSignal);
+      } catch (error) {
+        if (readSignal.aborted || clock.monotonicMs() >= deadlineMs) {
+          break;
+        }
+
+        if (!isCheckError(error) || ENDING_CLASSES.includes(error.errorClass)) {
+          throw error;
+        }
+
+        watched.lastReadOk = false;
+        watched.lastError = error;
+
+        if (!await pauseBefore(context, config.httpTimeoutMs, deadlineMs, readSignal)) {
+          break;
+        }
+
+        continue;
+      }
+
+      const atMs = clock.monotonicMs();
+
+      if (readSignal.aborted || atMs >= deadlineMs) {
         break;
       }
 
-      continue;
-    }
+      telegram.polls += 1;
 
-    telegram.polls += 1;
+      if (read.retryAfterS !== undefined) {
+        watched.lastReadOk = false;
+        watched.lastError = new CheckError('telegram_api_unavailable', { detail: `Telegram asked to wait ${String(read.retryAfterS)} s` });
 
-    if (read.retryAfterS !== undefined) {
-      pauseMs = read.retryAfterS * MS_PER_SECOND;
-      watched.lastReadOk = false;
-      watched.lastError = new CheckError('telegram_api_unavailable', { detail: `Telegram asked to wait ${String(read.retryAfterS)} s` });
+        if (!await pauseBefore(context, read.retryAfterS * MS_PER_SECOND, deadlineMs, readSignal)) {
+          break;
+        }
 
-      if (!await pauseBefore(context, pauseMs, deadlineMs, signal)) {
+        continue;
+      }
+
+      watched.lastReadOk = true;
+      delete watched.lastError;
+      telegram.offset = read.nextOffset;
+
+      for (const message of read.messages) {
+        if (!onMessage(message, atMs)) {
+          telegram.unmatched += 1;
+        }
+      }
+
+      const pauseMs = EMPTY_POLL_INTERVAL_MS - (atMs - readStartedMs);
+
+      if (read.messages.length === 0 && pauseMs > 0 && !await pauseBefore(context, pauseMs, deadlineMs, readSignal)) {
         break;
       }
-
-      continue;
     }
-
-    watched.lastReadOk = true;
-    delete watched.lastError;
-    telegram.offset = read.nextOffset;
-
-    const atMs = clock.monotonicMs();
-
-    for (const message of read.messages) {
-      if (!onMessage(message, atMs)) {
-        telegram.unmatched += 1;
-      }
-    }
+  } finally {
+    deadline.dispose();
   }
 
   return watched;
@@ -398,8 +412,8 @@ export function telegramFormedStage(timeoutMs: number): StageSpec<TelegramContex
 
       telegram.formedOk = true;
 
-      if (state.acceptedAtMs !== undefined) {
-        details.latencyMs = Math.round(webhook.atMs - state.acceptedAtMs);
+      if (state.sendStartedAtMs !== undefined) {
+        details.latencyMs = Math.round(webhook.atMs - state.sendStartedAtMs);
       }
 
       if (arrivals.unmatched > 0) {
@@ -414,7 +428,7 @@ export function telegramFormedStage(timeoutMs: number): StageSpec<TelegramContex
 
 /**
  * Stage `telegram_delivered`: reads the group until the notification of the run shows up or the delivery time is over.
- * @param timeoutMs Time limit of the stage, which leaves room for the last read after the delivery time.
+ * @param timeoutMs Time limit of the stage, including time for an aborted read to settle.
  * @returns Stage spec.
  */
 export function telegramDeliveredStage(timeoutMs: number): StageSpec<TelegramContext> {
@@ -456,7 +470,12 @@ export function telegramDeliveredStage(timeoutMs: number): StageSpec<TelegramCon
       if (foundAtMs !== undefined) {
         telegram.found = true;
         telegram.lastReadOk = true;
-        telegram.latencyMs = Math.round(foundAtMs - (state.acceptedAtMs ?? startedMs));
+
+        if (state.sendStartedAtMs === undefined) {
+          return { status: 'ok' };
+        }
+
+        telegram.latencyMs = Math.round(foundAtMs - state.sendStartedAtMs);
 
         return { status: 'ok',
           details: { latencyMs: telegram.latencyMs } };
@@ -508,8 +527,8 @@ function probeIsNeeded(context: TelegramContext): boolean {
 }
 
 /**
- * Stage `telegram_probe`: when the notification of Hawk did not arrive, sends a message through @codex_bot itself and waits for it, which tells the Hawk worker from the rest of the chain.
- * @param timeoutMs Time limit of the stage: one send, the wait and one read after it.
+ * Stage `telegram_probe`: sends a direct message through @codex_bot when the Hawk notification was not observed.
+ * @param timeoutMs Time limit of the stage: one send, the wait and time for an aborted read to settle.
  * @returns Stage spec.
  */
 export function telegramProbeStage(timeoutMs: number): StageSpec<TelegramContext> {
@@ -560,8 +579,8 @@ export function telegramProbeStage(timeoutMs: number): StageSpec<TelegramContext
 
       probe.readsOk = watched.lastReadOk === true;
 
-      if (hawkAtMs !== undefined) {
-        probe.lateHawkMessageMs = Math.round(hawkAtMs - (state.acceptedAtMs ?? sentMs));
+      if (hawkAtMs !== undefined && state.sendStartedAtMs !== undefined) {
+        probe.lateHawkMessageMs = Math.round(hawkAtMs - state.sendStartedAtMs);
       }
 
       if (arrivedAtMs !== undefined) {

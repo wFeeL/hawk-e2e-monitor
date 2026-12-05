@@ -49,6 +49,8 @@ interface SetupOptions {
   answer?: FakeNotifyAnswer;
   /** Time limit of one request. */
   httpTimeoutMs?: number;
+  /** Replaces delivery while testing an in-flight send. */
+  send?: typeof sendNotify;
   /** Send alerts to the log only. */
   noUrl?: boolean;
   /** Masks secrets. */
@@ -97,6 +99,7 @@ async function setup(options: SetupOptions = {}): Promise<Setup> {
     logger,
     clock,
     redact: options.redact ?? (text => text),
+    ...options.send === undefined ? {} : { send: options.send },
     config });
 
   cleanups.push(async () => {
@@ -304,6 +307,58 @@ describe('alerter: delivery', () => {
     expect(messages(bot).map(text => /<b>([^<]+)<\/b>/u.exec(text)?.[1])).toEqual(['FAILED', 'RECOVERED']);
   });
 
+  it('does not overtake an earlier alert with the same timestamp', async () => {
+    const { alerter, bot, clock } = await setup({ answer: { status: 500 } });
+
+    alerter.onRunFinished(failedRow(clock), NO_RESULT);
+    await alerter.flush(SIGNAL);
+    expect(alerter.onRunFinished(okRow(clock), NO_RESULT)).toBe('recovered');
+
+    bot.setAnswer({});
+    await alerter.flush(SIGNAL);
+    expect(bot.requests).toHaveLength(1);
+
+    await clock.advance(RETRY_MS);
+    await alerter.flush(SIGNAL);
+    expect(messages(bot).slice(1)).toEqual([
+      expect.stringContaining('<b>FAILED</b>'),
+      expect.stringContaining('<b>RECOVERED</b>'),
+    ]);
+  });
+
+  it('a second alert in backoff blocks a due third alert', async () => {
+    const { alerter, bot, clock, history } = await setup();
+
+    alerter.onRunFinished(failedRow(clock), NO_RESULT);
+    await clock.advance(1);
+    alerter.onRunFinished(failedRow(clock, { scenario: 'check-notification' }), NO_RESULT);
+    await clock.advance(1);
+    alerter.onRunFinished(failedRow(clock, { scenario: 'sourcemaps' }), NO_RESULT);
+    history.alertAttempt(2, { nextAttemptAt: new Date(clock.wallTime().getTime() + RETRY_MS).toISOString() });
+
+    await alerter.flush(SIGNAL);
+    expect(messages(bot)).toEqual([expect.stringContaining(SCENARIO)]);
+
+    await clock.advance(RETRY_MS);
+    await alerter.flush(SIGNAL);
+    expect(messages(bot).slice(1)).toEqual([
+      expect.stringContaining('check-notification'),
+      expect.stringContaining('sourcemaps'),
+    ]);
+  });
+
+  it('drops a message older than 24 hours even if its next attempt is later', async () => {
+    const { alerter, bot, clock, history } = await setup();
+
+    alerter.onRunFinished(failedRow(clock), NO_RESULT);
+    await clock.advance(24 * HOUR_MS + 1);
+    history.alertAttempt(1, { nextAttemptAt: new Date(clock.wallTime().getTime() + RETRY_MS).toISOString() });
+
+    await alerter.flush(SIGNAL);
+    expect(history.oldestUnsentAlert()).toBeUndefined();
+    expect(bot.requests).toHaveLength(0);
+  });
+
   it('a hanging bot ends the flush at the time limit while onRunFinished returned at once', async () => {
     const { alerter, bot, clock, history } = await setup({ answer: { delayMs: 30_000 },
       httpTimeoutMs: 300 });
@@ -463,6 +518,162 @@ describe('alerter: storage failure', () => {
       } });
   }
 
+  it('retries a failed direct alert after storage recovers', async () => {
+    const control = { broken: true };
+    const { alerter, bot, clock, logger } = await setup({ wrap: breakable(control),
+      answer: { answerFor: message => message.includes('<b>FAILED</b>') ? { status: 500 } : undefined } });
+
+    expect(alerter.onRunFinished(failedRow(clock), NO_RESULT)).toBe('failed');
+    await vi.waitFor(() => {
+      expect(logger.lines.some(line => line.msg === 'alert could not be sent directly')).toBe(true);
+    });
+
+    control.broken = false;
+    bot.setAnswer({});
+    await clock.advance(RETRY_MS);
+    expect(alerter.onRunFinished(okRow(clock), NO_RESULT)).toBe('recovered');
+    await alerter.flush(SIGNAL);
+    await alerter.flush(SIGNAL);
+
+    expect(messages(bot).slice(2)).toEqual([
+      expect.stringContaining('<b>FAILED</b>'),
+      expect.stringContaining('<b>RECOVERED</b>'),
+    ]);
+  });
+
+  it('holds a new alert when the stored queue order cannot be checked', async () => {
+    const control = { broken: false };
+    const { alerter, bot, clock } = await setup({ answer: { status: 500 },
+      wrap: base => ({ ...breakable(control)(base),
+        oldestUnsentAlert: (): string | undefined => {
+          if (control.broken) {
+            throw new Error('alert_outbox is unavailable');
+          }
+
+          return base.oldestUnsentAlert();
+        },
+        unsentAlerts: (limit) => {
+          if (control.broken) {
+            throw new Error('alert_outbox is unavailable');
+          }
+
+          return base.unsentAlerts(limit);
+        } }) });
+
+    alerter.onRunFinished(failedRow(clock), NO_RESULT);
+    await alerter.flush(SIGNAL);
+    expect(messages(bot)).toEqual([expect.stringContaining('<b>FAILED</b>')]);
+
+    control.broken = true;
+    bot.setAnswer({});
+    await clock.advance(1);
+    expect(alerter.onRunFinished(okRow(clock), NO_RESULT)).toBe('recovered');
+    await alerter.flush(SIGNAL);
+    expect(messages(bot).slice(1)).toEqual([expect.stringContaining('STORAGE FAILING')]);
+
+    control.broken = false;
+    await clock.advance(RETRY_MS);
+    await alerter.flush(SIGNAL);
+
+    expect(messages(bot).slice(2)).toEqual([
+      expect.stringContaining('<b>FAILED</b>'),
+      expect.stringContaining('<b>RECOVERED</b>'),
+    ]);
+  });
+
+  it('persists a confirmed direct alert on a flush without sending it again', async () => {
+    const control = { broken: true };
+    const { alerter, bot, clock, history } = await setup({ wrap: breakable(control) });
+
+    expect(alerter.onRunFinished(failedRow(clock), NO_RESULT)).toBe('failed');
+    await vi.waitFor(() => {
+      expect(bot.requests).toHaveLength(2);
+    });
+
+    control.broken = false;
+    await alerter.flush(SIGNAL);
+
+    expect(history.alertState(SCENARIO)?.state).toBe('failing');
+    expect(messages(bot).filter(text => text.includes('<b>FAILED</b>'))).toHaveLength(1);
+  });
+
+  it('saves an undelivered alert at shutdown when storage recovers before the next flush', async () => {
+    const database = await tempDatabase();
+    const control = { broken: true };
+
+    cleanups.push(async () => database.remove());
+
+    const first = await setup({ database: database.path,
+      wrap: breakable(control),
+      answer: { answerFor: message => message.includes('<b>FAILED</b>') ? { status: 500 } : undefined } });
+
+    first.alerter.onRunFinished(failedRow(first.clock), NO_RESULT);
+    await vi.waitFor(() => {
+      expect(first.logger.lines.some(line => line.msg === 'alert could not be sent directly')).toBe(true);
+    });
+
+    control.broken = false;
+    first.bot.setAnswer({});
+    await first.alerter.stop();
+    expect(messages(first.bot)).toHaveLength(2);
+
+    const reopened = await setup({ database: database.path });
+
+    expect(reopened.history.alertState(SCENARIO)?.state).toBe('failing');
+    await reopened.alerter.flush(SIGNAL);
+    expect(messages(reopened.bot)).toEqual([expect.stringContaining('<b>FAILED</b>')]);
+  });
+
+  it('tries the final alert write without waiting on a SQLite lock', async () => {
+    const database = await tempDatabase();
+    const control = { broken: true };
+
+    cleanups.push(async () => database.remove());
+
+    const { alerter, bot, clock, logger } = await setup({ database: database.path,
+      wrap: breakable(control) });
+
+    alerter.onRunFinished(failedRow(clock), NO_RESULT);
+    await vi.waitFor(() => {
+      expect(messages(bot)[1]).toContain('<b>FAILED</b>');
+    });
+
+    control.broken = false;
+    const blocker = new DatabaseSync(database.path);
+
+    try {
+      blocker.exec('BEGIN IMMEDIATE');
+      const started = performance.now();
+
+      await alerter.stop();
+      expect(performance.now() - started).toBeLessThan(2500);
+      expect(logger.lines.some(line => line.msg === 'alert storage failed: save'
+        && line.error instanceof Error && line.error.message === 'database is locked')).toBe(true);
+    } finally {
+      blocker.close();
+    }
+  });
+
+  it('tracks an unsent direct alert in health and expires it after 24 hours', async () => {
+    const control = { broken: true };
+    const { alerter, bot, clock, history } = await setup({ wrap: breakable(control),
+      answer: { status: 500 } });
+
+    expect(alerter.onRunFinished(failedRow(clock), NO_RESULT)).toBe('failed');
+    await alerter.flush(SIGNAL);
+    expect(alerter.health().backlogAgeMs).toBe(0);
+
+    await clock.advance(24 * HOUR_MS + 1);
+    await alerter.flush(SIGNAL);
+    expect(alerter.health().backlogAgeMs).toBeNull();
+
+    control.broken = false;
+    bot.setAnswer({});
+    await alerter.flush(SIGNAL);
+    expect(history.alertState(SCENARIO)?.announced).toBe(false);
+    expect(messages(bot).filter(text => text.includes('<b>FAILED</b>'))).toHaveLength(1);
+  });
+
   it('sends STORAGE FAILING and the alert directly, once per episode', async () => {
     const control = { broken: true };
     const { alerter, bot, clock, history } = await setup({ wrap: breakable(control) });
@@ -536,7 +747,49 @@ describe('alerter: storage failure', () => {
     expect(alerter.failures()).toBe(failures);
   });
 
-  it('a probe that works clears the flag, but a second STORAGE FAILING waits for a real save', async () => {
+  it('keeps storage unhealthy until the pending state can be written', async () => {
+    const control = { broken: true };
+    const { alerter, bot, clock, history } = await setup({ wrap: base => ({ ...base,
+      saveAlert: (...args): void => {
+        if (control.broken) {
+          throw new Error('alert_state is unavailable');
+        }
+
+        base.saveAlert(...args);
+      } }) });
+
+    alerter.onRunFinished(failedRow(clock), NO_RESULT);
+    await alerter.flush(SIGNAL);
+
+    expect(messages(bot)[1]).toContain('<b>FAILED</b>');
+    expect(history.alertState(SCENARIO)).toBeUndefined();
+    expect(alerter.health().storageFailing).toBe(true);
+
+    control.broken = false;
+    expect(alerter.health().storageFailing).toBe(true);
+
+    await alerter.flush(SIGNAL);
+    expect(history.alertState(SCENARIO)?.state).toBe('failing');
+    expect(alerter.health().storageFailing).toBe(false);
+  });
+
+  it('a successful probe clears the flag when there are no pending writes', async () => {
+    const control = { broken: true };
+    const { alerter } = await setup({ wrap: base => ({ ...base,
+      oldestUnsentAlert: (): string | undefined => {
+        if (control.broken) {
+          throw new Error('alert_outbox is unavailable');
+        }
+
+        return base.oldestUnsentAlert();
+      } }) });
+
+    expect(alerter.health().storageFailing).toBe(true);
+    control.broken = false;
+    expect(alerter.health().storageFailing).toBe(false);
+  });
+
+  it('a second STORAGE FAILING waits for a successful alert write', async () => {
     const control = { broken: true };
     const { alerter, bot, clock } = await setup({ wrap: breakable(control) });
     const stillFailing = (runId: string): RunRow => failedRow(clock, { errorClass: 'collector_unavailable',
@@ -550,7 +803,7 @@ describe('alerter: storage failure', () => {
     });
 
     control.broken = false;
-    expect(alerter.health().storageFailing).toBe(false);
+    expect(alerter.health().storageFailing).toBe(true);
 
     // The write path is still unproven for the alerts themselves: the fault returns, and the episode goes on.
     control.broken = true;
@@ -631,7 +884,7 @@ describe('alerter: storage failure', () => {
 });
 
 describe('alerter: unreadable state and failing text', () => {
-  it('an unreadable state still raises the alert directly, with STORAGE FAILING', async () => {
+  it('an unreadable state raises STORAGE FAILING and defers the run decision', async () => {
     const { alerter, bot, clock } = await setup({ wrap: history => ({ ...history,
       alertState: () => {
         throw new Error('locked');
@@ -640,36 +893,42 @@ describe('alerter: unreadable state and failing text', () => {
         throw new Error('locked');
       } }) });
 
-    expect(alerter.onRunFinished(failedRow(clock), NO_RESULT)).toBe('failed');
-    await vi.waitFor(() => {
-      expect(bot.requests).toHaveLength(2);
-    });
+    expect(alerter.onRunFinished(failedRow(clock), NO_RESULT)).toBeUndefined();
+    await alerter.flush(SIGNAL);
+    expect(bot.requests).toHaveLength(1);
     expect(messages(bot)[0]).toContain('STORAGE FAILING');
     expect(messages(bot)[0]).toContain('locked');
-    expect(messages(bot)[1]).toContain('<b>FAILED</b>');
     expect(alerter.health().storageFailing).toBe(true);
   });
 
-  it('does not trust a state it could not read: every run starts from the database again', async () => {
-    const { alerter, bot, clock, history } = await setup({ wrap: wrapped => ({ ...wrapped,
-      alertState: () => {
-        throw new Error('locked');
-      } }) });
+  it('counts deferred failures in arrival order after reading the stored state', async () => {
+    const control = { broken: true };
+    const { alerter, bot, clock, history } = await setup({ threshold: 2,
+      wrap: wrapped => ({ ...wrapped,
+        alertState: (scenario) => {
+          if (control.broken) {
+            throw new Error('locked');
+          }
 
-    expect(alerter.onRunFinished(failedRow(clock), NO_RESULT)).toBe('failed');
-    expect(alerter.onRunFinished(failedRow(clock, { runId: 'rcccccccccccccccc' }), NO_RESULT)).toBe('failed');
-    await vi.waitFor(() => {
-      expect(bot.requests).toHaveLength(3);
-    });
-    expect(history.oldestUnsentAlert()).toBeUndefined();
+          return wrapped.alertState(scenario);
+        } }) });
+
+    expect(alerter.onRunFinished(failedRow(clock), NO_RESULT)).toBeUndefined();
+    expect(alerter.onRunFinished(failedRow(clock, { runId: 'rcccccccccccccccc' }), NO_RESULT)).toBeUndefined();
+    expect(history.alertState(SCENARIO)).toBeUndefined();
+
+    control.broken = false;
+    await alerter.flush(SIGNAL);
+
+    expect(history.alertState(SCENARIO)?.failureStreak).toBe(2);
+    expect(messages(bot).slice(1)).toEqual([expect.stringContaining('<b>FAILED</b>')]);
   });
 
-  it('sends RECOVERED after one failed read in the middle of a stored failing episode', async () => {
+  it('replays RECOVERED after the stored failing episode can be read again', async () => {
     const control = { broken: true };
     const { alerter, bot, clock, history } = await setup({ wrap: wrapped => ({ ...wrapped,
       alertState: (scenario) => {
         if (control.broken) {
-          control.broken = false;
           throw new Error('locked');
         }
 
@@ -691,12 +950,13 @@ describe('alerter: unreadable state and failing text', () => {
       reported: [],
       updatedAt: clock.wallTime().toISOString() });
 
-    // The first read fails: ok after ok says nothing, and the derived state must not be kept.
     expect(alerter.onRunFinished(okRow(clock), NO_RESULT)).toBeUndefined();
-    expect(alerter.onRunFinished(okRow(clock), NO_RESULT)).toBe('recovered');
+    control.broken = false;
+    await clock.advance(RETRY_MS);
     await vi.waitFor(() => {
       expect(messages(bot).some(message => message.includes('RECOVERED'))).toBe(true);
     });
+    expect(history.alertState(SCENARIO)?.state).toBe('ok');
   });
 
   it('a text that cannot be built still queues the transition with a plain message', async () => {
@@ -762,6 +1022,34 @@ describe('alerter: timer', () => {
     alerter.onRunFinished(failedRow(clock), NO_RESULT);
     await clock.advance(RETRY_MS * 3);
     expect(bot.requests).toHaveLength(0);
+  });
+
+  it('does not start another delivery after stop while an acknowledged send is finishing', async () => {
+    const accepted = Promise.withResolvers<void>();
+    const firstStarted = Promise.withResolvers<void>();
+    const sent: string[] = [];
+    const { alerter, clock, history } = await setup({ send: async (_url, text) => {
+      sent.push(text);
+      firstStarted.resolve();
+      await accepted.promise;
+    } });
+
+    alerter.onRunFinished(failedRow(clock), NO_RESULT);
+    alerter.onRunFinished(okRow(clock), NO_RESULT);
+    const flushing = alerter.flush(SIGNAL);
+
+    await firstStarted.promise;
+    const stopping = alerter.stop();
+
+    accepted.resolve();
+    await stopping;
+    await flushing;
+    await alerter.flush(SIGNAL);
+
+    expect(sent).toEqual([expect.stringContaining('<b>FAILED</b>')]);
+    expect(history.pendingAlerts(clock.wallTime().toISOString(), 5).map(row => row.text)).toEqual([
+      expect.stringContaining('<b>RECOVERED</b>'),
+    ]);
   });
 });
 
@@ -968,6 +1256,26 @@ describe('alerter: one alert for an outage of Hawk', () => {
     expect(second.alerter.onRunFinished(up(second.clock, SCENARIO), NO_RESULT)).toBe('recovered');
   });
 
+  it('uses the trusted state read by a skipped run during a later read failure', async () => {
+    const control = { broken: false };
+    const { alerter, bot, clock, history } = await setup({ wrap: base => ({ ...base,
+      alertState: (scenario) => {
+        if (control.broken) {
+          throw new Error('disk unavailable');
+        }
+
+        return base.alertState(scenario);
+      } }) });
+
+    history.saveAlert(announcedDown(clock, SCENARIO, { open: [] }));
+    expect(alerter.onRunFinished(failedRow(clock, { status: 'skipped' }), NO_RESULT)).toBeUndefined();
+    control.broken = true;
+
+    expect(alerter.onRunFinished(okRow(clock), NO_RESULT)).toBe('recovered');
+    await alerter.flush(SIGNAL);
+    expect(messages(bot)).toEqual([expect.stringContaining('<b>RECOVERED</b>')]);
+  });
+
   it('a state saved while the storage failed is written with the next successful save', async () => {
     const control = { broken: true };
     const { alerter, clock, history } = await setup({ scenarios: SCENARIO_NAMES,
@@ -1092,12 +1400,11 @@ describe('alerter: a rejected head does not hold the queue for a day', () => {
     expect(logger.lines.some(line => line.msg === GIVEN_UP)).toBe(false);
   });
 
-  it('a delivered message whose mark failed is not sent again', async () => {
-    let failures = 1;
+  it('keeps storage unhealthy until the sent mark is saved without resending the message', async () => {
+    let markFails = true;
     const { alerter, bot, clock, history } = await setup({ wrap: base => ({ ...base,
       alertAttempt: (id, update): void => {
-        if (update.sentAt !== undefined && failures > 0) {
-          failures -= 1;
+        if (update.sentAt !== undefined && markFails) {
           throw new Error('disk full');
         }
 
@@ -1108,10 +1415,73 @@ describe('alerter: a rejected head does not hold the queue for a day', () => {
     await alerter.flush(SIGNAL);
     expect(bot.requests).toHaveLength(1);
     expect(history.oldestUnsentAlert()).toBeDefined();
+    history.probeAlertStorage(clock.wallTime().toISOString());
+    expect(alerter.health().storageFailing).toBe(true);
+
+    markFails = false;
+    expect(alerter.health().storageFailing).toBe(true);
 
     await alerter.flush(SIGNAL);
     expect(bot.requests).toHaveLength(1);
     expect(history.oldestUnsentAlert()).toBeUndefined();
+    expect(alerter.health().storageFailing).toBe(false);
+  });
+
+  it('retries an accepted alert after reopening the database without its sent mark', async () => {
+    const database = await tempDatabase();
+
+    cleanups.push(async () => database.remove());
+
+    const first = await setup({ database: database.path,
+      wrap: base => ({ ...base,
+        alertAttempt: (id, update): void => {
+          if (update.sentAt !== undefined) {
+            throw new Error('disk full');
+          }
+
+          base.alertAttempt(id, update);
+        } }) });
+
+    first.alerter.onRunFinished(failedRow(first.clock), NO_RESULT);
+    await first.alerter.flush(SIGNAL);
+    expect(messages(first.bot)).toEqual([expect.stringContaining('<b>FAILED</b>')]);
+    await first.alerter.stop();
+    expect(first.history.oldestUnsentAlert()).toBeDefined();
+
+    const reopened = await setup({ database: database.path });
+
+    await reopened.alerter.flush(SIGNAL);
+    expect(messages(reopened.bot)).toEqual(messages(first.bot));
+    expect(reopened.history.oldestUnsentAlert()).toBeUndefined();
+  });
+
+  it('saves a confirmed sent mark on shutdown when storage recovers before the next flush', async () => {
+    const database = await tempDatabase();
+    const control = { broken: true };
+
+    cleanups.push(async () => database.remove());
+
+    const first = await setup({ database: database.path,
+      wrap: base => ({ ...base,
+        alertAttempt: (id, update): void => {
+          if (control.broken && update.sentAt !== undefined) {
+            throw new Error('disk full');
+          }
+
+          base.alertAttempt(id, update);
+        } }) });
+
+    first.alerter.onRunFinished(failedRow(first.clock), NO_RESULT);
+    await first.alerter.flush(SIGNAL);
+    expect(messages(first.bot)).toHaveLength(1);
+
+    control.broken = false;
+    await first.alerter.stop();
+    const reopened = await setup({ database: database.path });
+
+    expect(reopened.history.oldestUnsentAlert()).toBeUndefined();
+    await reopened.alerter.flush(SIGNAL);
+    expect(messages(reopened.bot)).toHaveLength(0);
   });
 });
 

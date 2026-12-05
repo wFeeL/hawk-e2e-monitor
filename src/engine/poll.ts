@@ -70,6 +70,8 @@ export interface PollResultNotFound {
   startedAtMs: number;
   /** Monotonic time of the last answer. */
   lastSuccessAtMs: number;
+  /** Last probe failure if no successful answer followed it. */
+  lastErrorAfterSuccess?: CheckError;
 }
 
 /** The API never answered successfully. */
@@ -163,6 +165,7 @@ export async function pollUntil<T>(probe: (signal: AbortSignal) => Promise<PollO
       if (observation.kind === 'absent') {
         successes += 1;
         lastSuccessAtMs = clock.monotonicMs();
+        lastError = undefined;
       } else {
         errors += 1;
         lastError = observation.error;
@@ -190,7 +193,8 @@ export async function pollUntil<T>(probe: (signal: AbortSignal) => Promise<PollO
       successes,
       errors,
       startedAtMs,
-      lastSuccessAtMs };
+      lastSuccessAtMs,
+      ...lastError === undefined ? {} : { lastErrorAfterSuccess: lastError } };
   }
 
   return { outcome: 'api_error',

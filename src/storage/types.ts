@@ -250,6 +250,8 @@ export type RunWithResult = RunRow & {
 export interface ListOptions {
   /** Only runs of this scenario. */
   scenario?: ScenarioName;
+  /** Only runs started by this trigger. */
+  trigger?: RunTrigger;
   /** Leaves out the runs of these scenarios. */
   exceptScenarios?: readonly ScenarioName[];
   /** Most rows to return. */

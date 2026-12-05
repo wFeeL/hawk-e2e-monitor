@@ -264,7 +264,7 @@ export function describeError(errorClass: ErrorClass, facts: MessageFacts): stri
         : join('The @codex_bot notify service did not take the probe message', [': ', what], [' for ', facts.url], ['; ', facts.detail],
             ['; if the bot shares a group with another bot, turn on Bot-to-Bot communication in BotFather', '']);
     case 'telegram_not_delivered':
-      return withDetail('Hawk formed the notification but it did not reach Telegram', facts.detail);
+      return withDetail('The Telegram notification was not observed within the delivery window', facts.detail);
     case 'alert_rejected':
       return join('codex.bot did not accept the alert', [': ', ifSet(facts.status, String)], [' ', facts.detail]);
   }

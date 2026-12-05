@@ -6,7 +6,7 @@ import type { Logger } from '../log/logger.js';
 import type { ScenarioName } from '../scenarios/names.js';
 import type { History } from '../storage/history.js';
 import { HttpStatus } from '../net/http-status.js';
-import type { AlertStateRow, OutboxRow } from '../storage/types.js';
+import type { AlertMessage, AlertStateRow, OutboxRow } from '../storage/types.js';
 import type { RunRow } from '../storage/types.js';
 import type { Clock } from '../time/clock.js';
 import { sendNotify } from './notify.js';
@@ -28,6 +28,26 @@ const REJECTIONS_BEFORE_SKIP = 3;
 interface SendFailure {
   /** What the send threw. */
   error: unknown;
+}
+
+/** A state transition whose write is still pending. */
+interface PendingWrite {
+  /** State to write with the message. */
+  state: AlertStateRow;
+  /** Alert to keep until SQLite or the direct sender accepts it. */
+  message?: AlertMessage;
+  /** Outcome of the direct send, when it was attempted. */
+  direct?: 'sending' | 'sent' | 'failed';
+}
+
+/** A finished run awaiting the first successful state read. */
+interface PendingRun {
+  /** Finished run. */
+  row: RunRow;
+  /** Full result, when available. */
+  result: RunResult | undefined;
+  /** Time the result reached the alerter. */
+  at: string;
 }
 
 /** What the alerter needs from outside. */
@@ -68,7 +88,7 @@ export interface AlerterHealth {
 export interface Alerter {
   /**
    * Decides what a finished run means for the alert state and queues the message; never throws.
-   * When the storage fails the state is kept in memory and the message goes out directly.
+   * When the storage fails the transition stays in memory and the message can go out directly.
    * @param row Finished run.
    * @param result Full result of the run, when there is one.
    * @returns Kind of the message produced, if any.
@@ -83,8 +103,8 @@ export interface Alerter {
   /** Starts the retry timer; after this, a queued message is also flushed at once. */
   start(): void;
   /**
-   * Stops the timer and waits for the sending in progress.
-   * @returns Resolves when nothing is in flight.
+   * Stops sending and tries to persist pending writes.
+   * @returns Resolves after any active send settles and the final write attempt ends.
    */
   stop(): Promise<void>;
   /**
@@ -122,15 +142,17 @@ export function createAlerter(deps: AlerterDeps): Alerter {
   const memory = new Map<ScenarioName, AlertStateRow>();
   let started = false;
   let loop: Promise<void> | undefined;
+  let stopping: Promise<void> | undefined;
   let flushing: Promise<FlushResult> | undefined;
   let again = false;
   let direct: Promise<void> = Promise.resolve();
+  let directActive = false;
   let rejectedInRow = 0;
   let storageFailing = false;
   let storageNoticeSent = false;
   let storageFailures = 0;
-  // States whose write failed; they go to the database with the next write that works.
-  const dirty = new Set<ScenarioName>();
+  const pendingWrites: PendingWrite[] = [];
+  const pendingRuns: PendingRun[] = [];
 
   const nowIso = (): string => clock.wallTime().toISOString();
   // A health probe only reads; it raises the flag but is not a failed write, so it stays out of the counter.
@@ -148,23 +170,16 @@ export function createAlerter(deps: AlerterDeps): Alerter {
     storageNoticeSent = false;
   };
 
-  /** Writes the states that missed an earlier write; the ones that fail again stay in the set. */
-  const writeDirty = (): void => {
-    for (const scenario of [...dirty]) {
-      const state = memory.get(scenario);
+  const queueWrite = (state: AlertStateRow, message?: AlertMessage): void => {
+    const last = pendingWrites.findLastIndex(write => write.state.scenario === state.scenario);
 
-      try {
-        if (state !== undefined) {
-          history.saveAlert(state, undefined);
-        }
-
-        dirty.delete(scenario);
-      } catch (error) {
-        storageFailed(error, 'save');
-
-        return;
-      }
+    if (last >= 0 && pendingWrites[last]?.message === undefined) {
+      pendingWrites.splice(last, 1);
     }
+
+    memory.set(state.scenario, state);
+    pendingWrites.push({ state,
+      ...message === undefined ? {} : { message } });
   };
 
   /**
@@ -200,8 +215,9 @@ export function createAlerter(deps: AlerterDeps): Alerter {
   /**
    * Marks the failing state of a scenario as not announced, so that the next failed run of any scenario announces the outage again.
    * @param scenario Scenario whose message was given up on.
+   * @param episode When supplied, only unannounce an alert for the same episode.
    */
-  const unannounce = (scenario: ScenarioName): void => {
+  const unannounce = (scenario: ScenarioName, episode?: AlertStateRow): void => {
     try {
       const state = memory.get(scenario) ?? history.alertState(scenario);
 
@@ -209,13 +225,12 @@ export function createAlerter(deps: AlerterDeps): Alerter {
         return;
       }
 
-      const next = { ...state,
-        announced: false };
+      if (episode !== undefined && state.episodeStartedAt !== episode.episodeStartedAt) {
+        return;
+      }
 
-      memory.set(scenario, next);
-      dirty.add(scenario);
-      history.saveAlert(next, undefined);
-      dirty.delete(scenario);
+      queueWrite({ ...state,
+        announced: false });
     } catch (error) {
       storageFailed(error, 'save');
     }
@@ -225,9 +240,9 @@ export function createAlerter(deps: AlerterDeps): Alerter {
    * Delivers a text now, without the queue; used while the storage is down.
    * @param text HTML text.
    * @param scenario Scenario for the log when there is no URL.
-   * @returns Resolves when the attempt ended; never rejects.
+   * @returns Whether the attempt was confirmed; never rejects.
    */
-  const sendDirect = async (text: string, scenario: ScenarioName): Promise<void> => {
+  const sendDirect = async (text: string, scenario: ScenarioName): Promise<boolean> => {
     try {
       if (monitoring.alertNotifyUrl === undefined) {
         logger.warn('alert', { scenario,
@@ -236,24 +251,103 @@ export function createAlerter(deps: AlerterDeps): Alerter {
         await send(monitoring.alertNotifyUrl, text, { httpTimeoutMs: config.httpTimeoutMs,
           clock }, stopper.signal);
       }
+
+      return true;
     } catch (error) {
       logger.error('alert could not be sent directly', { error: redact(describe(error)) });
+
+      return false;
     }
   };
 
-  const sendAfterStorageFailure = (text: string, scenario: ScenarioName, error: unknown): void => {
+  const firstUndelivered = (): PendingWrite | undefined => pendingWrites.find(write => write.message !== undefined && write.direct !== 'sent');
+
+  const oldestPending = (): string | undefined => {
+    const write = firstUndelivered()?.message?.at;
+    const run = pendingRuns[0]?.at;
+
+    return run !== undefined && (write === undefined || run < write) ? run : write;
+  };
+
+  const canSendDirect = (at: string): boolean => {
+    try {
+      const oldest = history.oldestUnsentAlert();
+
+      return oldest === undefined || oldest > at;
+    } catch {
+      return false;
+    }
+  };
+
+  const sendAfterStorageFailure = (scenario: ScenarioName, error: unknown): void => {
+    if (stopper.signal.aborted) {
+      return;
+    }
+
     const notice = storageNoticeSent
       ? undefined
       : storageFailingText(config.instanceId, describe(error), redact);
 
+    if (notice === undefined && directActive) {
+      return;
+    }
+
     storageNoticeSent = true;
+    directActive = true;
     direct = direct.then(async () => {
-      if (notice !== undefined) {
+      if (notice !== undefined && !stopper.signal.aborted) {
         await sendDirect(notice, scenario);
       }
 
-      await sendDirect(text, scenario);
+      while (!stopper.signal.aborted) {
+        const next = firstUndelivered();
+
+        if (next?.message === undefined || next.direct === 'failed' || !canSendDirect(next.message.at)) {
+          return;
+        }
+
+        next.direct = 'sending';
+        next.direct = await sendDirect(next.message.text, next.state.scenario) ? 'sent' : 'failed';
+      }
+    }).finally(() => {
+      directActive = false;
     });
+  };
+
+  const writePending = (): void => {
+    for (let next = pendingWrites[0]; next !== undefined && next.direct !== 'sending'; next = pendingWrites[0]) {
+      try {
+        history.saveAlert(next.state, next.direct === 'sent' ? undefined : next.message);
+        pendingWrites.shift();
+        storageWorked();
+      } catch (error) {
+        storageFailed(error, 'save');
+
+        if (firstUndelivered() !== undefined) {
+          sendAfterStorageFailure(next.state.scenario, error);
+        }
+
+        return;
+      }
+    }
+  };
+
+  const isStale = (at: string, now: string): boolean => Date.parse(now) - Date.parse(at) > MS_PER_DAY;
+
+  const expirePending = (now: string): void => {
+    for (const write of [...pendingWrites]) {
+      const { message, state } = write;
+
+      if (message === undefined || write.direct === 'sent' || write.direct === 'sending' || !isStale(message.at, now)) {
+        continue;
+      }
+
+      delete write.message;
+      unannounce(state.scenario, state);
+      logger.error('alert dropped', { scenario: state.scenario,
+        runId: message.runId,
+        createdAt: message.at });
+    }
   };
 
   // Messages the bot accepted whose "sent" mark could not be written; they are never sent again.
@@ -261,17 +355,16 @@ export function createAlerter(deps: AlerterDeps): Alerter {
 
   /**
    * Writes the "sent" mark of a message the bot accepted.
-   * @param row Message.
+   * @param id Message id.
    * @returns False when the write failed, so the caller stops and the mark is retried first on the next flush.
    */
-  const markSent = (row: OutboxRow): boolean => {
+  const markSent = (id: number): boolean => {
     try {
-      history.alertAttempt(row.id, { sentAt: nowIso() });
-      delivered.delete(row.id);
+      history.alertAttempt(id, { sentAt: nowIso() });
+      delivered.delete(id);
 
       return true;
     } catch (error) {
-      delivered.add(row.id);
       storageFailed(error, 'mark');
 
       return false;
@@ -338,13 +431,14 @@ export function createAlerter(deps: AlerterDeps): Alerter {
    * @returns True when the message was dropped.
    */
   const dropIfStale = (row: OutboxRow, now: string): boolean => {
-    if (Date.parse(now) - Date.parse(row.createdAt) <= MS_PER_DAY) {
+    if (!isStale(row.createdAt, now)) {
       return false;
     }
 
     history.alertAttempt(row.id, { droppedAt: now,
       error: 'dropped after 24 hours' });
     unannounce(row.scenario);
+    writePending();
     logger.error('alert dropped', { scenario: row.scenario,
       runId: row.runId,
       createdAt: row.createdAt });
@@ -356,15 +450,9 @@ export function createAlerter(deps: AlerterDeps): Alerter {
     const result = { sent: 0,
       failed: 0 };
     const now = nowIso();
-    const rows = history.pendingAlerts(now, FLUSH_BATCH);
-    const oldest = history.oldestUnsentAlert();
+    const rows = history.unsentAlerts(FLUSH_BATCH);
 
-    // A newer message must not overtake an older one that waits for its retry time.
-    if (rows[0] !== undefined && oldest !== undefined && rows[0].createdAt > oldest) {
-      return result;
-    }
-
-    for (let index = 0; index < rows.length; index += 1) {
+    for (let index = 0; index < rows.length && !signal.aborted; index += 1) {
       const row = rows[index];
 
       if (row === undefined) {
@@ -372,15 +460,25 @@ export function createAlerter(deps: AlerterDeps): Alerter {
       }
 
       if (delivered.has(row.id)) {
-        if (markSent(row)) {
+        if (markSent(row.id)) {
           continue;
         }
 
         break;
       }
 
+      const waiting = oldestPending();
+
+      if (waiting !== undefined && waiting < row.createdAt) {
+        break;
+      }
+
       if (dropIfStale(row, now)) {
         continue;
+      }
+
+      if (row.nextAttemptAt > now) {
+        break;
       }
 
       if (monitoring.alertNotifyUrl === undefined) {
@@ -395,11 +493,16 @@ export function createAlerter(deps: AlerterDeps): Alerter {
 
       if (failure === undefined) {
         result.sent += 1;
+        delivered.add(row.id);
 
-        if (markSent(row)) {
+        if (!signal.aborted && markSent(row.id)) {
           continue;
         }
 
+        break;
+      }
+
+      if (signal.aborted) {
         break;
       }
 
@@ -415,34 +518,123 @@ export function createAlerter(deps: AlerterDeps): Alerter {
       const nextIndex = rows.findIndex((item, at) => at > index && !delivered.has(item.id) && !dropIfStale(item, now));
       const next = rows[nextIndex];
 
-      if (next === undefined) {
+      if (next === undefined || next.nextAttemptAt > now || (waiting !== undefined && waiting < next.createdAt)) {
         break;
       }
 
       const second = await trySend(next, signal);
 
       if (second !== undefined) {
-        result.failed += 1;
-        recordFailure(next, second.error, now);
+        if (!signal.aborted) {
+          result.failed += 1;
+          recordFailure(next, second.error, now);
+        }
 
+        break;
+      }
+
+      delivered.add(next.id);
+      result.sent += 1;
+
+      if (signal.aborted) {
         break;
       }
 
       history.alertAttempt(row.id, { droppedAt: now,
         error: 'rejected by codex.bot 3 times' });
       unannounce(row.scenario);
+      writePending();
       logger.error('alert dropped after rejections', { scenario: row.scenario,
         runId: row.runId,
         text: row.text });
-      result.sent += 1;
       index = nextIndex;
 
-      if (!markSent(next)) {
+      if (!markSent(next.id)) {
         break;
       }
     }
 
     return result;
+  };
+
+  /**
+   * Builds the alert text, or a plain one when the full text cannot be built, so a transition is never left without a message.
+   * @param kind Kind of the alert.
+   * @param input Everything the full text needs.
+   * @returns HTML text.
+   */
+  const textOf = (kind: AlertKind, input: AlertTextInput): string => {
+    try {
+      return alertText(input, redact);
+    } catch (error) {
+      logger.error('alert text could not be built', { error: redact(describe(error)) });
+
+      return plainAlertText(kind, input.scenario, config.instanceId);
+    }
+  };
+
+  const decideRun = ({ row, result, at }: PendingRun, previous: AlertStateRow | undefined): AlertKind | undefined => {
+    const first = decideAlert(previous, row, { alertAfterFailures: scenarioSettings(config, row.scenario).alertAfterFailures,
+      repeatsOn: config.repeatEveryNRuns > 0,
+      transportMode: config.transportMode }, at, { transport: result?.transport ?? plannedTransport(row.scenario, row.sequence, config.transportMode) });
+    const heldBack = previous?.state === 'failing' && !previous.announced;
+    const outage = row.status !== 'ok' && row.failedStage !== undefined && AVAILABILITY_STAGES.includes(row.failedStage);
+    const { state, kind } = shareEpisode(previous, first, row, heldBack || outage ? leadersOf(row.scenario) : []);
+
+    if (state !== previous) {
+      const message = kind === undefined
+        ? undefined
+        : { text: textOf(kind, { kind,
+            instanceId: config.instanceId,
+            scenario: row.scenario,
+            row,
+            state,
+            ...result === undefined ? {} : { result },
+            now: at }),
+          runId: row.runId,
+          at };
+
+      queueWrite(state, message);
+    } else {
+      memory.set(row.scenario, state);
+    }
+
+    return kind;
+  };
+
+  const processPending = (now: string): AlertKind | undefined => {
+    expirePending(now);
+    let kind: AlertKind | undefined;
+
+    for (let next = pendingRuns[0]; next !== undefined; next = pendingRuns[0]) {
+      const { at, row } = next;
+
+      if (isStale(at, now)) {
+        pendingRuns.shift();
+        logger.error('deferred alert expired before the state was readable', { scenario: row.scenario,
+          runId: row.runId,
+          createdAt: at });
+        continue;
+      }
+
+      let previous: AlertStateRow | undefined;
+
+      try {
+        previous = memory.get(row.scenario) ?? history.alertState(row.scenario);
+      } catch (error) {
+        storageFailed(error, 'read');
+        sendAfterStorageFailure(row.scenario, error);
+        kind = undefined;
+        break;
+      }
+
+      kind = decideRun(next, previous);
+      pendingRuns.shift();
+    }
+
+    writePending();
+
+    return kind;
   };
 
   const flush = async (signal: AbortSignal): Promise<FlushResult> => {
@@ -454,17 +646,29 @@ export function createAlerter(deps: AlerterDeps): Alerter {
 
     const total = { sent: 0,
       failed: 0 };
+    const deliverySignal = AbortSignal.any([signal, stopper.signal]);
+
+    if (deliverySignal.aborted) {
+      return total;
+    }
 
     flushing = (async (): Promise<FlushResult> => {
       try {
         do {
           again = false;
 
-          const part = await deliver(signal);
+          await direct;
+
+          if (deliverySignal.aborted) {
+            break;
+          }
+
+          processPending(nowIso());
+          const part = await deliver(deliverySignal);
 
           total.sent += part.sent;
           total.failed += part.failed;
-        } while (again && !signal.aborted);
+        } while (again && !deliverySignal.aborted);
       } catch (error) {
         storageFailed(error, 'flush');
       }
@@ -487,92 +691,14 @@ export function createAlerter(deps: AlerterDeps): Alerter {
     }
   };
 
-  /**
-   * Builds the alert text, or a plain one when the full text cannot be built, so a transition is never left without a message.
-   * @param kind Kind of the alert.
-   * @param input Everything the full text needs.
-   * @returns HTML text.
-   */
-  const textOf = (kind: AlertKind, input: AlertTextInput): string => {
-    try {
-      return alertText(input, redact);
-    } catch (error) {
-      logger.error('alert text could not be built', { error: redact(describe(error)) });
-
-      return plainAlertText(kind, input.scenario, config.instanceId);
-    }
-  };
-
   const onRunFinished: Alerter['onRunFinished'] = (row, result) => {
     try {
-      const now = nowIso();
-      let previous: AlertStateRow | undefined = memory.get(row.scenario);
-      let readError: unknown;
+      const at = nowIso();
 
-      if (previous === undefined) {
-        try {
-          previous = history.alertState(row.scenario);
-        } catch (error) {
-          storageFailed(error, 'read');
-          readError = error;
-        }
-      }
-
-      const first = decideAlert(previous, row, { alertAfterFailures: scenarioSettings(config, row.scenario).alertAfterFailures,
-        repeatsOn: config.repeatEveryNRuns > 0,
-        transportMode: config.transportMode }, now, { transport: result?.transport ?? plannedTransport(row.scenario, row.sequence, config.transportMode) });
-      const heldBack = previous?.state === 'failing' && !previous.announced;
-      const outage = row.status !== 'ok' && row.failedStage !== undefined && AVAILABILITY_STAGES.includes(row.failedStage);
-      const needsLeaders = readError === undefined && (heldBack || outage);
-      const decision = shareEpisode(previous, first, row, needsLeaders ? leadersOf(row.scenario) : []);
-      const { kind } = decision;
-
-      // A state derived without the stored one would hide the real episode from every later run, so it is not kept.
-      if (readError === undefined) {
-        memory.set(row.scenario, decision.state);
-      }
-
-      const text = kind === undefined
-        ? undefined
-        : textOf(kind, { kind,
-            instanceId: config.instanceId,
-            scenario: row.scenario,
-            row,
-            state: decision.state,
-            ...result === undefined ? {} : { result },
-            now });
-
-      if (readError !== undefined) {
-        // Without the stored state nothing can be queued, so the message goes out directly.
-        if (text !== undefined) {
-          sendAfterStorageFailure(text, row.scenario, readError);
-        }
-
-        return kind;
-      }
-
-      try {
-        if (decision.state !== previous) {
-          history.saveAlert(decision.state, text === undefined
-            ? undefined
-            : { text,
-                runId: row.runId,
-                at: now });
-          // Only a real write proves the storage works; an unchanged state touches nothing.
-          storageWorked();
-        }
-      } catch (error) {
-        storageFailed(error, 'save');
-        dirty.add(row.scenario);
-
-        if (text !== undefined) {
-          sendAfterStorageFailure(text, row.scenario, error);
-        }
-
-        return kind;
-      }
-
-      writeDirty();
+      pendingRuns.push({ row,
+        result,
+        at });
+      const kind = processPending(at);
 
       if (kind !== undefined) {
         requestFlush();
@@ -605,35 +731,60 @@ export function createAlerter(deps: AlerterDeps): Alerter {
     })();
   };
 
-  const stop: Alerter['stop'] = async () => {
+  const stop: Alerter['stop'] = () => {
     stopper.abort();
-    await loop;
-    await flushing?.catch(() => undefined);
-    await direct;
+    stopping ??= (async (): Promise<void> => {
+      await loop;
+      await flushing?.catch(() => undefined);
+      await direct;
+
+      if (delivered.size === 0 && pendingRuns.length === 0 && pendingWrites.length === 0) {
+        return;
+      }
+
+      try {
+        history.withoutWaitingForLock(() => {
+          for (const id of delivered) {
+            if (!markSent(id)) {
+              break;
+            }
+          }
+
+          processPending(nowIso());
+        });
+      } catch (error) {
+        storageFailed(error, 'stop');
+      }
+    })();
+
+    return stopping;
   };
 
   const health: Alerter['health'] = () => {
-    let backlogAgeMs: number | null = null;
+    let oldest = oldestPending();
+    const now = nowIso();
+    const hasPendingStorage = pendingRuns.length > 0 || pendingWrites.length > 0 || delivered.size > 0;
 
     try {
-      const oldest = history.oldestUnsentAlert();
+      const stored = history.oldestUnsentAlert();
 
-      backlogAgeMs = oldest === undefined ? null : Date.parse(nowIso()) - Date.parse(oldest);
+      if (stored !== undefined && (oldest === undefined || stored < oldest)) {
+        oldest = stored;
+      }
 
-      // Runs with an unchanged state write nothing, so after a passing fault only a probe write can clear the flag.
+      // The outbox probe cannot verify the storage operation that is still pending.
       // The notice flag stays: only a real save ends the episode, so a second notice never goes out within it.
-      if (storageFailing) {
-        history.probeAlertStorage(nowIso());
+      if (storageFailing && !hasPendingStorage) {
+        history.probeAlertStorage(now);
         storageFailing = false;
-        writeDirty();
       }
     } catch (error) {
       storageFailed(error, 'health', false);
     }
 
-    return { backlogAgeMs,
+    return { backlogAgeMs: oldest === undefined ? null : Date.parse(now) - Date.parse(oldest),
       rejectedInRow,
-      storageFailing };
+      storageFailing: storageFailing || hasPendingStorage };
   };
 
   return {

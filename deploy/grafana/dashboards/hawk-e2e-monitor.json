@@ -35,7 +35,9 @@
             "type": "prometheus",
             "uid": "prometheus"
           },
-          "expr": "hawk_e2e_last_status",
+          "expr": "(hawk_e2e_last_status and on (job, instance, scenario) ((time() - hawk_e2e_last_status_timestamp_seconds) <= on (job, instance, scenario) (2 * hawk_e2e_scenario_interval_seconds)) and on (job, instance) (up == 1)) or on (job, instance, scenario) (0 * last_over_time(hawk_e2e_scenario_interval_seconds[24h]) - 1)",
+          "instant": true,
+          "range": false,
           "legendFormat": "{{scenario}}"
         }
       ],
@@ -56,6 +58,10 @@
                 "0": {
                   "text": "failed",
                   "color": "red"
+                },
+                "-1": {
+                  "text": "Нет свежих данных",
+                  "color": "gray"
                 }
               }
             }
@@ -64,8 +70,12 @@
             "mode": "absolute",
             "steps": [
               {
-                "color": "red",
+                "color": "gray",
                 "value": null
+              },
+              {
+                "color": "red",
+                "value": 0
               },
               {
                 "color": "yellow",
@@ -91,7 +101,7 @@
           ]
         }
       },
-      "description": "Status of the last run of each scenario, endpoints-probe included; the probe does not alert through ScenarioFailing."
+      "description": "Shows the last result from a reachable monitor for up to two scenario intervals. Scenarios seen in the last 24 hours stay visible when the monitor stops responding."
     },
     {
       "id": 2,

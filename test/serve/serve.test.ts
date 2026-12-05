@@ -14,10 +14,11 @@ import type { ScenarioRunner } from '../../src/scheduler/scheduler.js';
 import { CheckError } from '../../src/errors/taxonomy.js';
 import { createProvisioner } from '../../src/notifications/provisioning.js';
 import { openDatabase } from '../../src/storage/database.js';
+import * as historyModule from '../../src/storage/history.js';
 import { createHistory } from '../../src/storage/history.js';
 import type { History } from '../../src/storage/history.js';
 import type { RunWithResult } from '../../src/storage/types.js';
-import { MATCH_CHANGED_KEY } from '../../src/storage/keys.js';
+import { MATCH_CHANGED_KEY, runSequenceKey } from '../../src/storage/keys.js';
 import { LEASE_KEY, LEASE_REFRESH_MS, LEASE_TWIN_MARGIN_MS, writeLease } from '../../src/storage/lease.js';
 import type { RunRow } from '../../src/storage/types.js';
 import { httpAddress } from '../support/address.js';
@@ -144,6 +145,8 @@ interface LaunchOptions {
   heartbeat?: HeartbeatConfig;
   /** Time added to the watchdog of a run, set on the configuration directly. */
   watchdogGraceMs?: number;
+  /** Shutdown budget, 1000 ms by default. */
+  shutdownTimeoutMs?: number;
   /** Stage timeouts that replace the test ones, set on the configuration directly. */
   timeouts?: Partial<StageTimeouts>;
   /** Replaces the runner of a scenario. */
@@ -208,7 +211,7 @@ async function launch(options: LaunchOptions = {}, hawk?: FakeHawk): Promise<Har
     TUNNEL_METRICS_URL: 'http://127.0.0.1:9100',
     ...options.env } });
   const config: Config = { ...deps.config,
-    shutdownTimeoutMs: 1000,
+    shutdownTimeoutMs: options.shutdownTimeoutMs ?? 1000,
     internal: { host: '127.0.0.1',
       port: 0 },
     notifications: { ...deps.config.notifications,
@@ -334,6 +337,37 @@ function titles(bot: FakeNotify): string[] {
 }
 
 describe('serve: scheduled runs and the history routes', () => {
+  it('keeps the legacy sequence when the oldest run is pruned at startup', async () => {
+    const oldRunId = 'rlllllllllllllll';
+    const startedAt = new Date(Date.now() - 172_800_000).toISOString();
+    const harness = await launch({ intervalMs: 60_000,
+      env: { HISTORY_RETENTION_DAYS: '1',
+        TRANSPORT_MODE: 'alternate' },
+      seed: (history) => {
+        history.startRun({ runId: oldRunId,
+          scenario: SEND,
+          sequence: 7,
+          trigger: 'schedule',
+          startedAt });
+        history.finishRun(oldRunId, { status: 'ok',
+          finishedAt: startedAt,
+          durationMs: 10,
+          degraded: [] });
+        history.deleteKv(runSequenceKey(SEND));
+      } });
+
+    await vi.waitFor(() => {
+      expect(finishedRows(harness).some(row => row.status === 'ok')).toBe(true);
+    }, WAIT);
+
+    const [row] = finishedRows(harness);
+    const saved = await (await get(harness, `/runs/${row?.runId ?? ''}`)).json() as RunWithResult;
+
+    expect(saved).toMatchObject({ sequence: 8,
+      result: { transport: 'ws' } });
+    expect((await get(harness, `/runs/${oldRunId}`)).status).toBe(404);
+  });
+
   it('runs the scenario twice, stores both runs and serves them through the routes', async () => {
     const harness = await launch();
 
@@ -933,6 +967,58 @@ describe('serve: heartbeat with a hung scenario', () => {
 });
 
 describe('serve: sweep of leftover events', () => {
+  it('leaves a hung removal for the next sweep and finishes within the Compose grace period', async () => {
+    const hawk = await hawkFor();
+    const { deps } = createTestDeps(hawk);
+    const { shutdownTimeoutMs } = deps.config;
+    const removal = Promise.withResolvers<string>();
+    const hung = Promise.withResolvers<boolean>();
+
+    cleanups.push(async () => {
+      hung.resolve(false);
+      await Promise.resolve();
+    });
+    const harness = await launch({ intervalMs: 600_000,
+      shutdownTimeoutMs,
+      timeouts: { cleanup: 2 * shutdownTimeoutMs },
+      wrapApi: api => ({ ...api,
+        removeEvent: async (_projectId, eventId) => {
+          removal.resolve(eventId);
+
+          return hung.promise;
+        } }) }, hawk);
+
+    const eventId = await removal.promise;
+    const beganStopping = systemClock.monotonicMs();
+
+    await harness.handle.stop();
+    const shutdownMs = systemClock.monotonicMs() - beganStopping;
+
+    expect(shutdownMs).toBeGreaterThanOrEqual(shutdownTimeoutMs - 20);
+    expect(shutdownMs).toBeLessThan(15_000);
+    expect(finishedRows(harness).at(-1)).toMatchObject({ status: 'aborted',
+      errorClass: 'monitor_stopped' });
+    expect(hawk.store.get(hawk.projectId, eventId)).toBeDefined();
+    expect(harness.bot.requests).toHaveLength(0);
+
+    const foreign = hawk.store.ingest(hawk.projectId, 'errors/nodejs', { title: `[e2e:${FAKE_ID}] rtttttttttttttta ${SEND}`,
+      context: { runId: 'rtttttttttttttta',
+        instanceId: 'other' } });
+    const restarted = await startServe({ config: harness.config,
+      logger: memoryLogger(),
+      clock: { ...systemClock,
+        wallTime: () => new Date(Date.now() + harness.config.monitoring.sweepMinAgeMs + 1000) },
+      overrides: { api: deps.api,
+        collector: deps.collector,
+        sweepFirstDelayMs: 20 } });
+
+    cleanups.push(async () => restarted.stop());
+    await vi.waitFor(() => {
+      expect(hawk.store.get(hawk.projectId, eventId)).toBeUndefined();
+    }, WAIT);
+    expect(hawk.store.get(hawk.projectId, foreign.id)).toBeDefined();
+  });
+
   it('removes the event a finished run left behind, on the timer', async () => {
     const hawk = await hawkFor();
     const stored = hawk.store.ingest(hawk.projectId, 'errors/nodejs', { title: `[e2e:${FAKE_ID}] rtttttttttttttta ${SEND}`,
@@ -1034,6 +1120,30 @@ describe('serve: independence from Hawk', () => {
 });
 
 describe('serve: start and stop', () => {
+  it('stops without waiting for the SQLite lock when it cannot release its lease', async () => {
+    const harness = await launch({ intervalMs: 600_000 });
+
+    await vi.waitFor(() => {
+      expect(finishedRows(harness).some(row => row.status === 'ok')).toBe(true);
+    }, WAIT);
+
+    const locker = openDatabase(harness.database.path);
+
+    locker.exec('BEGIN IMMEDIATE');
+
+    try {
+      const before = performance.now();
+
+      await harness.handle.stop();
+
+      expect(performance.now() - before).toBeLessThan(2500);
+      expect(inspect(harness, history => history.getKv(LEASE_KEY))).toBeDefined();
+      expect(harness.logger.lines.some(line => line.msg === 'could not free the lease')).toBe(true);
+    } finally {
+      locker.close();
+    }
+  });
+
   it('turns runs left in running by an earlier process into aborted monitor_restarted', async () => {
     const harness = await launch({ intervalMs: 600_000,
       seed: (history) => {
@@ -1265,6 +1375,141 @@ describe('serve: start and stop', () => {
       pid: 1 } })).rejects.toThrow('Another serve (pid 9)');
   });
 
+  it.each(['UPDATE', 'DELETE'])('releases its lease when recovery writes fail during startup (%s)', async (operation) => {
+    const hawk = await hawkFor();
+    const database = await tempDatabase();
+    const { deps } = createTestDeps(hawk);
+    const db = openDatabase(database.path);
+    const history = createHistory(db);
+    const previous = 'raaaaaaaaaaaaaaaa';
+
+    cleanups.push(async () => {
+      history.close();
+      await database.remove();
+    });
+    history.startRun({ runId: previous,
+      scenario: SEND,
+      sequence: 1,
+      trigger: 'schedule',
+      startedAt: '2025-01-01T00:00:00.000Z' });
+
+    if (operation === 'DELETE') {
+      history.finishRun(previous, { status: 'ok',
+        finishedAt: '2025-01-01T00:00:01.000Z',
+        durationMs: 1000,
+        degraded: [] });
+    }
+
+    db.exec(`CREATE TRIGGER recovery_fails BEFORE ${operation} ON runs BEGIN SELECT RAISE(ABORT, 'recovery write failed'); END`);
+
+    const config: Config = { ...deps.config,
+      internal: { host: '127.0.0.1',
+        port: 0 },
+      monitoring: { ...deps.config.monitoring,
+        scenarios: [SEND],
+        databasePath: database.path } };
+
+    await expect(startServe({ config,
+      logger: memoryLogger(),
+      identity: { hostname: 'original',
+        pid: 1 } })).rejects.toThrow('recovery write failed');
+    db.exec('DROP TRIGGER recovery_fails');
+
+    const restarted = await startServe({ config,
+      logger: memoryLogger(),
+      identity: { hostname: 'restarted',
+        pid: 2 } });
+
+    cleanups.push(async () => restarted.stop());
+    expect(history.getKv(LEASE_KEY)).toContain('"hostname":"restarted"');
+  });
+
+  it('keeps the original startup error when releasing the lease also fails', async () => {
+    const hawk = await hawkFor();
+    const database = await tempDatabase();
+    const { deps } = createTestDeps(hawk);
+    const db = openDatabase(database.path);
+    const history = createHistory(db);
+    const logger = memoryLogger();
+
+    cleanups.push(async () => {
+      history.close();
+      await database.remove();
+    });
+    history.startRun({ runId: 'raaaaaaaaaaaaaaaa',
+      scenario: SEND,
+      sequence: 1,
+      trigger: 'schedule',
+      startedAt: '2025-01-01T00:00:00.000Z' });
+    db.exec('CREATE TRIGGER recovery_fails BEFORE UPDATE ON runs BEGIN SELECT RAISE(ABORT, \'recovery write failed\'); END');
+    db.exec('CREATE TRIGGER release_fails BEFORE DELETE ON kv BEGIN SELECT RAISE(ABORT, \'lease release failed\'); END');
+
+    await expect(startServe({ config: { ...deps.config,
+      monitoring: { ...deps.config.monitoring,
+        databasePath: database.path } },
+    logger })).rejects.toThrow('recovery write failed');
+    expect(logger.lines).toContainEqual(expect.objectContaining({ msg: 'could not free the lease' }));
+  });
+
+  it('lets the startup lease release wait out a transient SQLite writer and restarts immediately', async () => {
+    const hawk = await hawkFor();
+    const database = await tempDatabase();
+    const { deps } = createTestDeps(hawk);
+    const config: Config = { ...deps.config,
+      internal: { host: '127.0.0.1',
+        port: 0 },
+      monitoring: { ...deps.config.monitoring,
+        scenarios: [SEND],
+        databasePath: database.path } };
+    const original = createHistory;
+    const writer = new Int32Array(new SharedArrayBuffer(Int32Array.BYTES_PER_ELEMENT));
+    const recoveryError = new Error('startup recovery exhausted its lock wait');
+    const releaseDelayMs = 40;
+
+    cleanups.push(async () => database.remove());
+
+    const injectLock = vi.spyOn(historyModule, 'createHistory').mockImplementationOnce((db) => {
+      const history = original(db);
+      let recoveryFailed = false;
+
+      return { ...history,
+        seedSequences: () => {
+          recoveryFailed = true;
+          throw recoveryError;
+        },
+        updateKv: (key, decide) => {
+          if (recoveryFailed && key === LEASE_KEY) {
+            // The writer outlasted the recovery write, and can leave during the release's busy wait.
+            const timeout = Number(db.prepare('PRAGMA busy_timeout').get()?.timeout ?? 0);
+
+            if (timeout < releaseDelayMs) {
+              throw new Error('database is locked');
+            }
+
+            Atomics.wait(writer, 0, 0, releaseDelayMs);
+          }
+
+          return history.updateKv(key, decide);
+        } };
+    });
+
+    try {
+      await expect(startServe({ config,
+        logger: memoryLogger(),
+        identity: { hostname: 'original',
+          pid: 1 } })).rejects.toBe(recoveryError);
+    } finally {
+      injectLock.mockRestore();
+    }
+
+    const restarted = await startServe({ config,
+      logger: memoryLogger(),
+      identity: { hostname: 'restarted',
+        pid: 2 } });
+
+    cleanups.push(async () => restarted.stop());
+  });
+
   it('names the path when the database cannot be opened', async () => {
     const hawk = await hawkFor();
     const database = await tempDatabase();
@@ -1304,6 +1549,63 @@ describe('serve: start and stop', () => {
     expect(rows[0]).toMatchObject({ status: 'aborted',
       errorClass: 'monitor_stopped' });
     expect(inspect(harness, history => history.getKv(LEASE_KEY))).toBeUndefined();
+  });
+
+  it.each([SEND, NOTIFY] as const)('waits for the %s scenario to remove its event after cancellation', async (scenario) => {
+    const port = await reservedPort();
+    const releaseRemoval = Promise.withResolvers<void>();
+    let mainWaiting = false;
+    let removalWaiting = false;
+
+    const harness = await launch({ scenarios: [scenario],
+      intervalMs: 600_000,
+      receiverPort: port,
+      resolveAddress: async () => Promise.resolve(httpAddress(port)),
+      env: { RULE_CACHE_WARMUP_MS: '50' },
+      wrapApi: api => ({ ...api,
+        findEvents: async (...args) => {
+          if (!mainWaiting) {
+            mainWaiting = true;
+
+            return new Promise((_resolve, reject) => {
+              args[2].addEventListener('abort', () => {
+                reject(args[2].reason as unknown);
+              }, { once: true });
+            });
+          }
+
+          return api.findEvents(...args);
+        },
+        removeEvent: async (...args) => {
+          removalWaiting = true;
+          await releaseRemoval.promise;
+
+          return api.removeEvent(...args);
+        } }) });
+
+    await vi.waitFor(() => {
+      expect(mainWaiting).toBe(true);
+      expect(harness.hawk.store.all(harness.hawk.projectId)).toHaveLength(1);
+    }, WAIT);
+
+    const stop = harness.handle.stop();
+    let endedBeforeCleanup;
+
+    try {
+      await vi.waitFor(() => {
+        expect(removalWaiting).toBe(true);
+      }, WAIT);
+      endedBeforeCleanup = await Promise.race([stop.then(() => true), systemClock.sleep(100).then(() => false)]);
+    } finally {
+      releaseRemoval.resolve();
+    }
+
+    await stop;
+    expect(endedBeforeCleanup).toBe(false);
+    expect(harness.hawk.store.all(harness.hawk.projectId)).toHaveLength(0);
+    expect(finishedRows(harness, scenario).at(-1)).toMatchObject({ status: 'aborted',
+      errorClass: 'monitor_stopped' });
+    expect(harness.bot.requests).toHaveLength(0);
   });
 
   it('/healthz is 503 once the scheduler is stopped, /readyz tells what is ready', async () => {
