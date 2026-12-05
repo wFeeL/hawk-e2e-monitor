@@ -380,9 +380,10 @@ describe('eventVisibleStage on a fake clock', () => {
    * Runs the stage with an API whose answers take fake time.
    * @param appearsAtMs When the search starts to find the event.
    * @param cardMs How long the card read takes.
+   * @param failsAt Whether the API probe fails at the given time.
    * @returns The result and the context.
    */
-  async function runOnFakeClock(appearsAtMs: number, cardMs: number): Promise<FakeRun> {
+  async function runOnFakeClock(appearsAtMs: number, cardMs: number, failsAt: (ms: number) => boolean = () => false): Promise<FakeRun> {
     const clock = createFakeClock();
     const { context, plan } = createTestScenario(harness.hawk());
     const found = { originalEventId: 'e'.repeat(24),
@@ -392,7 +393,13 @@ describe('eventVisibleStage on a fake clock', () => {
       ...groom(plan.catcherType, eventMessage(context).payload),
       usersAffected: 1 } as EventCard;
     const api: HawkApi = { ...context.api,
-      findEvents: () => Promise.resolve(clock.monotonicMs() >= appearsAtMs ? [found] : []),
+      findEvents: () => {
+        const now = clock.monotonicMs();
+
+        return failsAt(now)
+          ? Promise.reject(new CheckError('api_unavailable', { status: 503 }))
+          : Promise.resolve(now >= appearsAtMs ? [found] : []);
+      },
       eventCard: async (_projectId, _eventId, signal) => {
         await clock.sleep(cardMs, signal);
 
@@ -442,5 +449,42 @@ describe('eventVisibleStage on a fake clock', () => {
     expect(result).toMatchObject({ status: 'failed',
       errorClass: 'event_not_found' });
     expect(context.state.event).toBeUndefined();
+  });
+
+  it('reports an inconclusive search when the API fails after the last empty answer', async () => {
+    vi.spyOn(Math, 'random').mockReturnValue(0.5);
+
+    const { result } = await runOnFakeClock(Number.POSITIVE_INFINITY, 0, ms => ms > 0);
+
+    expect(result).toMatchObject({ status: 'failed',
+      errorClass: 'api_unavailable',
+      details: { pollOutcome: 'api_error',
+        successes: 1,
+        errors: 15,
+        lastSuccessAgoMs: 8000 } });
+    expect(result.message).toContain('HTTP 503');
+  });
+
+  it('reports event_not_found when a successful empty answer follows an API failure', async () => {
+    vi.spyOn(Math, 'random').mockReturnValue(0.5);
+
+    const { result } = await runOnFakeClock(Number.POSITIVE_INFINITY, 0, ms => ms === 500);
+
+    expect(result).toMatchObject({ status: 'failed',
+      errorClass: 'event_not_found',
+      details: { successes: 15,
+        errors: 1,
+        lastSuccessAgoMs: 500 } });
+  });
+
+  it('finds the event when the API recovers after an empty answer and failed probes', async () => {
+    vi.spyOn(Math, 'random').mockReturnValue(0.5);
+
+    const { result } = await runOnFakeClock(1500, 0, ms => ms > 0 && ms < 1500);
+
+    expect(result).toMatchObject({ status: 'ok',
+      details: { pollOutcome: 'found',
+        attempts: 4,
+        errors: 2 } });
   });
 });

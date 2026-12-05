@@ -323,13 +323,16 @@ describe('runCheckCommand with check-notification', () => {
       }
     }
 
-    it('a check that creates the rule records the change and says the notification was not checked', async () => {
-      const { code, stderr } = await runNotification({ preProvision: false,
+    it('exits unsuccessful when the notification check was skipped during warmup', async () => {
+      const { code, stdout, stderr } = await runNotification({ preProvision: false,
         env: { RULE_CACHE_WARMUP_MS: '300' } });
+      const result = JSON.parse(stdout) as RunResult;
 
-      expect(code, stderr).toBe(0);
+      expect(code, stderr).toBe(1);
       expect(Number.isNaN(Date.parse(storedChange() ?? ''))).toBe(false);
-      expect(stderr).toContain('notification not checked: rule cache warmup');
+      expect(stderr).toContain('skipped: rule cache warmup');
+      expect(result.stages.find(stage => stage.name === 'notification_formed')).toMatchObject({ status: 'skipped',
+        details: { reason: 'rule_cache_warmup' } });
     });
 
     /**

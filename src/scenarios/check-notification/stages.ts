@@ -151,6 +151,8 @@ interface WebhookProject {
 interface WebhookItem {
   /** The event itself. */
   event?: WebhookEvent;
+  /** Id of the repetition, null for a first event. */
+  repetitionId?: unknown;
 }
 
 /** The part of a webhook payload the monitor reads. */
@@ -501,15 +503,17 @@ export function notificationFormedStage(timeoutMs: number): StageSpec<Notificati
           details };
       }
 
-      const latencyMs: Partial<Record<ArrivalKind, number>> = {};
+      if (state.sendStartedAtMs !== undefined) {
+        const latencyMs: Partial<Record<ArrivalKind, number>> = {};
 
-      for (const arrival of [webhook, loop]) {
-        if (arrival !== undefined && state.acceptedAtMs !== undefined) {
-          latencyMs[arrival.channel] = Math.round(arrival.atMs - state.acceptedAtMs);
+        for (const arrival of [webhook, loop]) {
+          if (arrival !== undefined) {
+            latencyMs[arrival.channel] = Math.round(arrival.atMs - state.sendStartedAtMs);
+          }
         }
-      }
 
-      details.latencyMs = latencyMs;
+        details.latencyMs = latencyMs;
+      }
 
       if (webhook !== undefined) {
         details.eventId = webhookEventId(webhook.rawBody);
@@ -546,26 +550,43 @@ export function thresholdBeforeRepeat(context: NotificationContext): () => void 
   };
 }
 
-/** An entry of the events of a webhook payload, as far as the repetition goes. */
-interface RepetitionItem {
-  /** Id of the repetition, null for a first event. */
-  repetitionId?: unknown;
-}
-
 /**
- * Reads the id of the repetition a webhook body names.
- * @param rawBody Body text.
- * @returns The id, `null` for a first event, undefined when the body says nothing.
+ * Checks that a threshold webhook names a repeat of the event found in Hawk.
+ * @param arrival Threshold webhook bound to the run.
+ * @param title Title that was sent.
+ * @param projectId Project of the monitor.
+ * @param originalEventId Id of the event group found by the API.
+ * @returns The first problem, or undefined.
  */
-function webhookRepetitionId(rawBody: string): string | null | undefined {
-  const id = (parseWebhook(rawBody)?.payload?.events?.[0] as RepetitionItem | undefined)?.repetitionId;
+function checkThresholdWebhook(arrival: Arrival, title: string, projectId: string, originalEventId: string | undefined): CheckError | undefined {
+  const entry = parseWebhook(arrival.rawBody)?.payload?.events?.[0];
 
-  return typeof id === 'string' || id === null ? id : undefined;
+  if (entry?.repetitionId === null) {
+    return new CheckError('threshold_early', { detail: 'the POST names no repetition, so it was sent for the first event' });
+  }
+
+  const problem = checkWebhook(arrival, title, projectId);
+
+  if (problem !== undefined) {
+    return problem;
+  }
+
+  if (typeof entry?.repetitionId !== 'string' || entry.repetitionId.trim() === '') {
+    return mismatch('webhook.repetitionId', 'a non-empty string', entry?.repetitionId);
+  }
+
+  if (originalEventId === undefined) {
+    return new CheckError('monitor_internal', { detail: 'threshold_formed ran without a found event' });
+  }
+
+  const eventId = entry.event?.id;
+
+  return eventId === originalEventId ? undefined : mismatch('webhook.event.id', originalEventId, eventId);
 }
 
 /**
  * Stage `threshold_formed`: after the repeat, waits for the threshold notification and checks it.
- * A POST before the repeat, or one with no repetition id, is the rule firing on the first event.
+ * A POST before the repeat, or one with a null repetition id, is the rule firing on the first event.
  * @param timeoutMs Time limit of the stage.
  * @returns Stage spec.
  */
@@ -628,19 +649,14 @@ export function thresholdFormedStage(timeoutMs: number): StageSpec<NotificationC
           details };
       }
 
-      if (webhookRepetitionId(arrival.rawBody) === null) {
-        return { status: 'failed',
-          error: new CheckError('threshold_early', { detail: 'the POST names no repetition, so it was sent for the first event' }) };
-      }
-
-      const problem = checkWebhook(arrival, plan.title, config.hawk.projectId);
+      const problem = checkThresholdWebhook(arrival, plan.title, config.hawk.projectId, state.event?.originalEventId);
 
       if (problem) {
         return { status: 'failed',
           error: problem };
       }
 
-      const sentAtMs = state.repeatAcceptedAtMs ?? state.acceptedAtMs;
+      const sentAtMs = state.repeatSendStartedAtMs;
       const details: StageDetails = { unmatched: arrivals.unmatched };
 
       if (sentAtMs !== undefined) {

@@ -61,7 +61,7 @@ function anyArrived(arrivals: Arrivals | undefined): boolean {
 /**
  * Builds the warnings, replacing «only one channel arrived» by a late-arrival note when the other came after cleanup.
  * @param stages Recorded stages.
- * @param state Run state with the acceptance time.
+ * @param state Run state with the send start.
  * @param notification Arrivals of the stage and after cleanup.
  * @returns Texts of the warnings.
  */
@@ -69,7 +69,7 @@ function buildWarnings(stages: readonly StageResult[], state: ScenarioState, not
   const { arrivals, finalArrivals } = notification;
   const warnings = stageWarnings(stages);
 
-  if (arrivals === undefined || finalArrivals === undefined || state.acceptedAtMs === undefined) {
+  if (arrivals === undefined || finalArrivals === undefined || state.sendStartedAtMs === undefined) {
     return warnings;
   }
 
@@ -78,7 +78,7 @@ function buildWarnings(stages: readonly StageResult[], state: ScenarioState, not
     const index = warnings.findIndex(text => text.startsWith(ONLY_PREFIX));
 
     if (arrivals[channel].length === 0 && finalArrivals[channel].length === 1 && late !== undefined && index >= 0) {
-      warnings[index] = `The ${channel} notification arrived after the pair wait, ${formatDuration(late.atMs - state.acceptedAtMs)} after the send`;
+      warnings[index] = `The ${channel} notification arrived after the pair wait, ${formatDuration(late.atMs - state.sendStartedAtMs)} after the send`;
     }
   }
 
@@ -87,7 +87,7 @@ function buildWarnings(stages: readonly StageResult[], state: ScenarioState, not
 
 /**
  * Summarises the arrivals for the result.
- * @param state Run state with the acceptance time.
+ * @param state Run state with the initial and repeated send starts.
  * @param finalArrivals Counts after cleanup.
  * @returns Latency per channel, the webhook's event id and the unmatched count.
  */
@@ -95,12 +95,12 @@ function summarize(state: ScenarioState, finalArrivals: Arrivals): RunNotificati
   const summary: RunNotification = { unmatched: finalArrivals.unmatched };
   const [webhook] = finalArrivals.webhook;
   const [loop] = finalArrivals.loop;
-  const accepted = state.acceptedAtMs;
+  const sent = state.sendStartedAtMs;
   const [threshold] = finalArrivals.threshold;
-  const repeated = state.repeatAcceptedAtMs;
+  const repeated = state.repeatSendStartedAtMs;
 
-  if (webhook !== undefined && accepted !== undefined) {
-    summary.webhook = { latencyMs: Math.round(webhook.atMs - accepted) };
+  if (webhook !== undefined && sent !== undefined) {
+    summary.webhook = { latencyMs: Math.round(webhook.atMs - sent) };
 
     try {
       const id = (JSON.parse(webhook.rawBody) as WebhookIds).payload?.events?.[0]?.event?.id;
@@ -113,8 +113,8 @@ function summarize(state: ScenarioState, finalArrivals: Arrivals): RunNotificati
     }
   }
 
-  if (loop !== undefined && accepted !== undefined) {
-    summary.loop = { latencyMs: Math.round(loop.atMs - accepted) };
+  if (loop !== undefined && sent !== undefined) {
+    summary.loop = { latencyMs: Math.round(loop.atMs - sent) };
   }
 
   if (threshold !== undefined && repeated !== undefined) {

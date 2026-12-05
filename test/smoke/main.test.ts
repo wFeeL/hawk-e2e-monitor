@@ -1,16 +1,19 @@
 import type { Buffer } from 'node:buffer';
 import { spawn } from 'node:child_process';
+import { randomUUID } from 'node:crypto';
 import { readFileSync, readdirSync, statSync } from 'node:fs';
 import { join } from 'node:path';
 import process from 'node:process';
 import { fileURLToPath } from 'node:url';
 import { setTimeout as sleep } from 'node:timers/promises';
-import { afterEach, beforeAll, describe, expect, it } from 'vitest';
+import { afterEach, beforeAll, describe, expect, it, vi } from 'vitest';
 import { openDatabase } from '../../src/storage/database.js';
 import { createHistory } from '../../src/storage/history.js';
+import type { RunRow } from '../../src/storage/types.js';
 import { tempDatabase } from '../support/database.js';
 import type { TempDatabase } from '../support/database.js';
-import { startFakeHawk } from '../support/fake-hawk/index.js';
+import { createDockerCommands } from '../support/docker.js';
+import { fakeHawkEnv, startFakeHawk } from '../support/fake-hawk/index.js';
 import type { FakeHawk } from '../support/fake-hawk/index.js';
 import { reservedPort } from '../support/ports.js';
 
@@ -19,6 +22,7 @@ const ENTRY = join(ROOT, 'dist', 'main.js');
 const STOP_LIMIT_MS = 10_000;
 const READY_LIMIT_MS = 20_000;
 const POLL_MS = 100;
+const SMOKE_IMAGE = process.env.HAWK_SMOKE_IMAGE ?? '';
 
 /** What a finished process wrote. */
 interface Finished {
@@ -112,20 +116,6 @@ async function runToEnd(args: string[], env: Record<string, string> = {}): Promi
   return start(args, env).done;
 }
 
-beforeAll(() => {
-  let built = 0;
-
-  try {
-    built = statSync(ENTRY).mtimeMs;
-  } catch {
-    // A missing file is reported below with the rest.
-  }
-
-  if (built === 0 || built < newestMtime(join(ROOT, 'src'))) {
-    throw new Error('run npm run build first');
-  }
-});
-
 afterEach(async () => {
   for (const cleanup of cleanups.splice(0).reverse()) {
     await cleanup();
@@ -133,6 +123,20 @@ afterEach(async () => {
 });
 
 describe('built entry point', () => {
+  beforeAll(() => {
+    let built = 0;
+
+    try {
+      built = statSync(ENTRY).mtimeMs;
+    } catch {
+      // A missing file is reported below with the rest.
+    }
+
+    if (built === 0 || built < newestMtime(join(ROOT, 'src'))) {
+      throw new Error('run npm run build first');
+    }
+  });
+
   it('prints the usage for --help and for a command with --help, without reading the configuration', async () => {
     for (const args of [['--help'], ['-h'], ['help'], ['run', '--help']]) {
       const result = await runToEnd(args);
@@ -246,3 +250,74 @@ describe('built entry point', () => {
     });
   });
 });
+
+it.skipIf(SMOKE_IMAGE === '')('starts the runtime image, verifies scheduled history, and reopens it after a clean stop', async () => {
+  const docker = createDockerCommands(ROOT, READY_LIMIT_MS);
+  const name = `hawk-e2e-smoke-${randomUUID()}`;
+  const port = await reservedPort();
+  const hawk = await startFakeHawk();
+  // Linux shares the fake's loopback, while Docker Desktop reaches it through the host gateway.
+  const linux = process.platform === 'linux';
+  const host = linux ? '127.0.0.1' : 'host.docker.internal';
+  const network = linux ? ['--network', 'host'] : ['--publish', `127.0.0.1:${String(port)}:${String(port)}`];
+  const env = { ...fakeHawkEnv(hawk),
+    HAWK_API_URL: hawk.api.url.replace('127.0.0.1', host),
+    HAWK_COLLECTOR_URL: hawk.collector.url.replace('127.0.0.1', host),
+    INSTANCE_ID: 'ci-image',
+    INTERNAL_HOST: linux ? '127.0.0.1' : '0.0.0.0',
+    INTERNAL_PORT: String(port),
+    SCENARIO_STAGGER_MS: '0',
+    DATABASE_PATH: '/app/data/monitor.db' };
+  const envArgs = Object.entries(env).flatMap(([key, value]) => ['--env', `${key}=${value}`]);
+  const get = async (path: string): Promise<Response> => {
+    const response = await fetch(`http://127.0.0.1:${String(port)}${path}`, { signal: AbortSignal.timeout(1000) });
+
+    expect(response.status, path).toBe(200);
+
+    return response;
+  };
+  const waitOptions = { timeout: READY_LIMIT_MS,
+    interval: POLL_MS };
+
+  try {
+    // Let Docker select both the built ENTRYPOINT and its default command.
+    await docker.run(['run', '--pull', 'never', '--detach', '--name', name, ...network, ...envArgs, SMOKE_IMAGE]);
+    await vi.waitFor(async () => get('/readyz'), waitOptions);
+
+    const run = await vi.waitFor(async () => {
+      const response = await get('/runs?scenario=send-and-receive-event');
+      const rows = await response.json() as RunRow[];
+      const completed = rows.find(row => row.status === 'ok' && row.trigger === 'schedule');
+
+      if (completed === undefined) {
+        throw new Error(`No successful scheduled run in ${JSON.stringify(rows)}`);
+      }
+
+      return completed;
+    }, waitOptions);
+
+    expect(run.stages).toContainEqual(expect.objectContaining({ name: 'event_visible',
+      status: 'ok' }));
+    expect(hawk.collector.posts).toBeGreaterThan(0);
+
+    await docker.stop(name, STOP_LIMIT_MS / 1000);
+    await docker.run(['start', name]);
+    await vi.waitFor(async () => get('/readyz'), waitOptions);
+
+    const response = await get(`/runs/${run.runId}`);
+    const restored = await response.json() as RunRow;
+
+    expect(restored).toMatchObject({ runId: run.runId,
+      trigger: 'schedule',
+      status: 'ok',
+      stages: run.stages });
+
+    await docker.stop(name, STOP_LIMIT_MS / 1000);
+  } catch (error) {
+    const logs = await docker.run(['logs', name]).catch(() => '');
+
+    throw new Error(`Runtime image ${SMOKE_IMAGE} smoke check failed${logs === '' ? '' : `\n${logs}`}`, { cause: error });
+  } finally {
+    await Promise.all([docker.run(['rm', '--force', '--volumes', name]).catch(() => undefined), hawk.close()]);
+  }
+}, 90_000);

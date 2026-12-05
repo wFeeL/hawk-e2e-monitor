@@ -1,7 +1,7 @@
 import { z } from 'zod';
+import { MAX_TIMER_DELAY_MS as MAX_DURATION_MS } from '../time/units.js';
 
-/** Largest delay `setTimeout` accepts; longer values fire immediately. */
-export const MAX_DURATION_MS = 2_147_483_647;
+export { MAX_DURATION_MS };
 
 /** Options of `durationMs`. */
 export interface DurationOptions {

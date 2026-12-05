@@ -199,7 +199,7 @@ export function createMetrics(options: MetricsOptions): MonitorMetrics {
     buckets: LATENCY_BUCKETS,
     registers });
   const notificationLatency = new Histogram({ name: `${PREFIX}notification_latency_seconds`,
-    help: 'Time from the answer of the collector to the first notification.',
+    help: 'Time from the corresponding event send start to the first notification.',
     labelNames: ['channel'],
     buckets: LATENCY_BUCKETS,
     registers });
@@ -213,6 +213,10 @@ export function createMetrics(options: MetricsOptions): MonitorMetrics {
     registers });
   const lastStatus = new Gauge({ name: `${PREFIX}last_status`,
     help: 'Result of the last run: 1 ok, 0.5 ok with a degradation, 0 failed or hung.',
+    labelNames: ['scenario'],
+    registers });
+  const lastStatusTimestamp = new Gauge({ name: `${PREFIX}last_status_timestamp_seconds`,
+    help: 'End of the run represented by last_status.',
     labelNames: ['scenario'],
     registers });
   const backlog = new Gauge({ name: `${PREFIX}alert_backlog_seconds`,
@@ -283,6 +287,11 @@ export function createMetrics(options: MetricsOptions): MonitorMetrics {
     }
   };
 
+  const setLastStatus = (scenario: ScenarioName, row: RunRow): void => {
+    lastStatus.set({ scenario }, statusValue(row));
+    lastStatusTimestamp.set({ scenario }, timestampOf(row));
+  };
+
   const count = (row: RunRow, result: RunResult | undefined): void => {
     const status = statusLabel(row);
 
@@ -313,7 +322,7 @@ export function createMetrics(options: MetricsOptions): MonitorMetrics {
 
     if (isVerdict(row, { aborts: true,
       warmup: false })) {
-      lastStatus.set({ scenario: row.scenario }, statusValue(row));
+      setLastStatus(row.scenario, row);
     }
 
     if (result !== undefined) {
@@ -340,7 +349,7 @@ export function createMetrics(options: MetricsOptions): MonitorMetrics {
     }
 
     if (status !== undefined) {
-      lastStatus.set({ scenario }, statusValue(status));
+      setLastStatus(scenario, status);
     }
   };
 

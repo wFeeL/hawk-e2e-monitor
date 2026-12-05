@@ -281,6 +281,33 @@ export async function startServe(deps: ServeDeps): Promise<ServeHandle> {
       throw new StartupError(`Another serve (pid ${String(claim.lease.pid)}) is running for DATABASE_PATH ${monitoring.databasePath}`);
     }
 
+    const releaseOwnLease = (): undefined => {
+      releaseLease(history, ownLease());
+    };
+    const freeLease = (waitForLock = false): void => {
+      try {
+        if (waitForLock) {
+          releaseOwnLease();
+        } else {
+          history.withoutWaitingForLock(releaseOwnLease);
+        }
+      } catch (error) {
+        logger.error('could not free the lease', { error });
+      }
+    };
+    const workers: Array<Promise<void>> = [];
+    let starting = true;
+
+    closers.push(async () => {
+      background.abort();
+      try {
+        await Promise.all(workers);
+      } finally {
+        freeLease(starting);
+      }
+    });
+
+    history.seedSequences(SCENARIO_NAMES);
     const aborted = history.abortRunning('monitor_restarted', now.toISOString());
 
     if (aborted.length > 0) {
@@ -289,13 +316,6 @@ export async function startServe(deps: ServeDeps): Promise<ServeHandle> {
 
     pruneHistory(history, config, now);
 
-    const freeLease = (): void => {
-      try {
-        releaseLease(history, ownLease());
-      } catch (error) {
-        logger.error('could not free the lease', { error });
-      }
-    };
     // A crash exit skips `stop`, and a lease left behind would keep the next start waiting.
     const exitFreeingLease = (code: number): void => {
       freeLease();
@@ -308,7 +328,7 @@ export async function startServe(deps: ServeDeps): Promise<ServeHandle> {
       exit: exitFreeingLease,
       databasePath: monitoring.databasePath });
 
-    const workers: Array<Promise<void>> = [
+    workers.push(
       every(clock, LEASE_REFRESH_MS, background.signal, renew, (error) => {
         logger.error('could not renew the lease', { error });
       }),
@@ -316,14 +336,8 @@ export async function startServe(deps: ServeDeps): Promise<ServeHandle> {
         pruneHistory(history, config, clock.wallTime());
       }, (error) => {
         logger.error('could not prune the history', { error });
-      }),
-    ];
-
-    closers.push(async () => {
-      background.abort();
-      await Promise.all(workers);
-      releaseLease(history, ownLease());
-    });
+      })
+    );
 
     const clients = createClients(config, clock);
     const api = overrides.api ?? clients.api;
@@ -426,14 +440,14 @@ export async function startServe(deps: ServeDeps): Promise<ServeHandle> {
     closers.push(async () => scheduler.stop());
     closers.push(async () => sweeper.stop());
 
+    scheduler.start();
     const heartbeat = createServeHeartbeat({ config,
       clock,
       logger,
       redact: masking.redact,
       scheduler,
       alerter,
-      metrics,
-      kv: history });
+      metrics });
 
     if (heartbeat !== undefined) {
       closers.push(() => {
@@ -441,7 +455,6 @@ export async function startServe(deps: ServeDeps): Promise<ServeHandle> {
       });
     }
 
-    scheduler.start();
     sweeper.start();
     heartbeat?.start();
     logger.info('serve started', { scenarios: monitoring.scenarios,
@@ -449,6 +462,8 @@ export async function startServe(deps: ServeDeps): Promise<ServeHandle> {
       databasePath: monitoring.databasePath });
 
     let stopPromise: Promise<void> | undefined;
+
+    starting = false;
 
     return {
       port: app.port,

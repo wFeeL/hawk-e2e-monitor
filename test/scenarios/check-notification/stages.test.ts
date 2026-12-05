@@ -606,6 +606,35 @@ describe('notificationBeforeSend', () => {
 });
 
 describe('notificationFormedStage', () => {
+  it.each(['accepted', 'uncertain'] as const)('measures callback latency from send start before a delayed acknowledgement (%s)', async (kind) => {
+    const clock = createFakeClock();
+    const parts = await scenario({ clock });
+    const { context } = parts;
+
+    vi.spyOn(context.collector, 'send').mockImplementationOnce(async () => {
+      await clock.sleep(100);
+
+      return kind === 'accepted'
+        ? { kind,
+            attempts: 1 }
+        : { kind,
+            attempts: 1,
+            cause: new CheckError('collector_unavailable', {}) };
+    });
+
+    const accepting = sendEvent(context);
+
+    await clock.advance(50);
+    await post(parts, 'webhook', webhookBody(parts), GOOD_HEADERS);
+    await post(parts, 'loop', JSON.stringify({ text: `**${parts.plan.title}**` }));
+    await clock.advance(50);
+    await accepting;
+
+    expect(await run(notificationFormedStage(FORMED_TIMEOUT_MS), context)).toMatchObject({ status: 'ok',
+      details: { latencyMs: { webhook: 50,
+        loop: 50 } } });
+  });
+
   it('is ok when both channels arrive for this event', async () => {
     const parts = await scenario();
 
@@ -1161,13 +1190,14 @@ async function postThreshold(parts: NotificationTestScenario, body: string): Pro
 /**
  * Builds a threshold webhook body for the run of a scenario.
  * @param parts Scenario with the plan.
- * @param repetitionId Id of the repetition, null for the first event.
+ * @param repetitionId Value of the repetition id, null for the first event.
+ * @param eventId Id of the event group.
  * @returns JSON text of the body.
  */
-function thresholdBody(parts: NotificationTestScenario, repetitionId: string | null): string {
+function thresholdBody(parts: NotificationTestScenario, repetitionId: unknown, eventId = parts.context.state.event?.originalEventId ?? 'e1'): string {
   return JSON.stringify({ type: 'event',
     payload: { project: { id: parts.context.config.hawk.projectId },
-      events: [{ event: { id: 'e1',
+      events: [{ event: { id: eventId,
         title: parts.plan.title },
       repetitionId }] } });
 }
@@ -1198,7 +1228,7 @@ describe('thresholdFormedStage', () => {
     expect(repeated.status).toBe('ok');
     expect(formed.status).toBe('ok');
     expect(formed.details?.latencyMs).toBeTypeOf('number');
-    expect(parts.context.state.repeatAcceptedAtMs).toBeTypeOf('number');
+    expect(parts.context.state.repeatSendStartedAtMs).toBeTypeOf('number');
     expect(parts.receiver.counts(parts.plan.runId).threshold).toHaveLength(1);
   });
 
@@ -1241,7 +1271,7 @@ describe('thresholdFormedStage', () => {
       culprit: 'hawk' });
   });
 
-  it('fails with threshold_early when the POST that comes after the repeat has no repetition id', async () => {
+  it('fails with threshold_early when the POST that comes after the repeat has a null repetition id', async () => {
     const parts = await scenario({ repeat: true });
 
     hawk.rules.remove(hawk.projectId, hawk.rules.list(hawk.projectId).find(rule => rule.whatToReceive === 'SEEN_MORE' && rule.including.length === 1)?.id ?? '');
@@ -1255,6 +1285,26 @@ describe('thresholdFormedStage', () => {
 
     expect(await run(thresholdFormedStage(FORMED_TIMEOUT_MS), context)).toMatchObject({ status: 'failed',
       errorClass: 'threshold_early' });
+  });
+
+  it.each([undefined, '', '  ', 42])('rejects an invalid threshold repetitionId (%j)', async (repetitionId) => {
+    const parts = await emptyThreshold();
+
+    await postThreshold(parts, thresholdBody(parts, repetitionId));
+
+    expect(await run(thresholdFormedStage(FORMED_TIMEOUT_MS), parts.context)).toMatchObject({ status: 'failed',
+      errorClass: 'notification_mismatch',
+      message: expect.stringContaining('webhook.repetitionId') as string });
+  });
+
+  it('rejects a threshold POST about another event group', async () => {
+    const parts = await emptyThreshold();
+
+    await postThreshold(parts, thresholdBody(parts, 'a-repetition', 'another-event'));
+
+    expect(await run(thresholdFormedStage(FORMED_TIMEOUT_MS), parts.context)).toMatchObject({ status: 'failed',
+      errorClass: 'notification_mismatch',
+      message: expect.stringContaining('webhook.event.id') as string });
   });
 
   it('fails with notification_timeout for the threshold channel when nothing arrives', async () => {

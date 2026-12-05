@@ -107,6 +107,7 @@ function stages(...changes: StageResult[]): StageResult[] {
 
 const STATE: ScenarioState = {
   sendMayHaveReached: false,
+  sendStartedAtMs: ACCEPTED_AT,
   acceptedAtMs: ACCEPTED_AT,
   event: { originalEventId: EVENT_ID,
     groupHash: 'g',
@@ -140,6 +141,25 @@ describe('decideNotificationVerdict', () => {
       eventId: EVENT_ID },
     loop: { latencyMs: 500 },
     unmatched: 0 });
+  });
+
+  it('summarizes callbacks seen before the acknowledgement using the send start', () => {
+    const seen = arrivals([arrival('webhook', 50)], [arrival('loop', 50)]);
+    const result = decideNotificationVerdict(stages(), { ...STATE,
+      sendStartedAtMs: 0,
+      acceptedAtMs: 100 }, notification(seen, seen), PROJECT, false);
+
+    expect(result.notification).toEqual({ webhook: { latencyMs: 50,
+      eventId: EVENT_ID },
+    loop: { latencyMs: 50 },
+    unmatched: 0 });
+  });
+
+  it('omits unmeasurable callback latencies when the send start was not recorded', () => {
+    const result = decideNotificationVerdict(stages(), { ...STATE,
+      sendStartedAtMs: undefined }, notification(BOTH, BOTH), PROJECT, false);
+
+    expect(result.notification).toEqual({ unmatched: 0 });
   });
 
   it('collects warnings of the stages in order, one text and a list', () => {
@@ -280,7 +300,8 @@ describe('decideNotificationVerdict', () => {
     const early = arrivals([arrival('webhook', 1300)], []);
 
     it('replaces the warning and reports its latency', () => {
-      const result = decideNotificationVerdict(stages(formed), STATE, notification(early, arrivals([arrival('webhook', 1300)], [arrival('loop', 1800)])), PROJECT, true);
+      const result = decideNotificationVerdict(stages(formed), { ...STATE,
+        acceptedAtMs: 1100 }, notification(early, arrivals([arrival('webhook', 1300)], [arrival('loop', 1800)])), PROJECT, true);
 
       expect(result.verdict.status).toBe('ok');
       expect(result.warnings).toEqual(['The loop notification arrived after the pair wait, 800 ms after the send']);
@@ -349,10 +370,10 @@ describe('decideNotificationVerdict', () => {
 
     it('one threshold post is fine and its latency counts from the repeat', () => {
       const result = decideNotificationVerdict([...stages(), stage('threshold_formed')], { ...STATE,
-        repeatAcceptedAtMs: 1800 }, notification(BOTH, withThreshold(post(2000))), PROJECT, true);
+        repeatSendStartedAtMs: 1950 }, notification(BOTH, withThreshold(post(2000))), PROJECT, true);
 
       expect(result.verdict.status).toBe('ok');
-      expect(result.notification?.threshold).toEqual({ latencyMs: 200 });
+      expect(result.notification?.threshold).toEqual({ latencyMs: 50 });
     });
 
     it('a failed threshold stage is the failure of the run', () => {

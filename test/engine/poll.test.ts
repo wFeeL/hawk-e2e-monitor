@@ -100,6 +100,35 @@ describe('pollUntil', () => {
       lastSuccessAtMs: 1500 });
   });
 
+  it('retains the last probe error after an empty answer', async () => {
+    const clock = createFakeClock();
+    const controller = new AbortController();
+    const forbidden = new CheckError('api_forbidden', { projectId: 'project' });
+    const polling = pollUntil((): Promise<PollObservation<string>> => {
+      switch (clock.monotonicMs()) {
+        case 0:
+          return Promise.resolve(absent());
+        case 500:
+          return Promise.resolve(apiDown());
+        default:
+          return Promise.resolve({ kind: 'error',
+            error: forbidden });
+      }
+    }, { clock,
+      signal: controller.signal,
+      random: () => 0.5 });
+
+    await clock.advance(1500);
+    controller.abort();
+
+    expect(await polling).toMatchObject({ outcome: 'not_found',
+      attempts: 3,
+      successes: 1,
+      errors: 2,
+      lastSuccessAtMs: 0,
+      lastErrorAfterSuccess: forbidden });
+  });
+
   it('api_error when no attempt succeeded', async () => {
     const clock = createFakeClock();
     const controller = new AbortController();

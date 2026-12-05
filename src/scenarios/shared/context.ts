@@ -11,10 +11,12 @@ export interface ScenarioState {
   sendOutcome?: SendOutcome;
   /** True when the event may have reached the collector although no answer confirmed it. */
   sendMayHaveReached: boolean;
+  /** Monotonic time when the first event send started. */
+  sendStartedAtMs?: number;
+  /** Monotonic time when the repeated event send started. */
+  repeatSendStartedAtMs?: number;
   /** Monotonic time of the collector's answer, or of the start of the send when it is uncertain. */
   acceptedAtMs?: number;
-  /** Monotonic time of the collector's answer to the second send, or of the start of that send when it is uncertain. */
-  repeatAcceptedAtMs?: number;
   /** The event found in Hawk. */
   event?: FoundEvent;
   /** Time from `acceptedAtMs` to the first sighting. */

@@ -1,5 +1,7 @@
+import { readFileSync } from 'node:fs';
 import perfHooks from 'node:perf_hooks';
 import { describe, expect, it, vi } from 'vitest';
+import dashboard from '../../deploy/grafana/dashboards/hawk-e2e-monitor.json' with { type: 'json' };
 import { createMetrics } from '../../src/metrics/metrics.js';
 import type { MonitorMetrics } from '../../src/metrics/metrics.js';
 import { TRANSPORTS } from '../../src/clients/collector.js';
@@ -21,6 +23,15 @@ const NOTIFY = 'check-notification';
 const FINISHED = '2026-03-10T10:00:05.000Z';
 const STARTED = '2026-03-10T10:00:00.000Z';
 const INTERVAL_MS = 600_000;
+
+it('uses the PromQL exercised by promtool in the scenario status panel', () => {
+  const query = dashboard.panels.find(panel => panel.title === 'Status by scenario')?.targets[0]?.expr;
+  const tests = readFileSync(new URL('../../deploy/prometheus/alerts.test.yml', import.meta.url), 'utf8');
+  const testedQuery = tests.match(/expr: >-\n((?: {10}\S[^\n]*\n)+)/u)?.[1]?.replace(/\s+/gu, ' ').trim();
+
+  expect(query).toBeTypeOf('string');
+  expect(testedQuery).toBe(query);
+});
 
 /** One series as `getMetricsAsJSON` returns it. */
 interface Series {
@@ -146,6 +157,7 @@ describe('onRunFinished', () => {
       trigger: 'schedule' })).toBe(1);
     expect(await read('hawk_e2e_failures_total', Object.fromEntries([['scenario', SEND], ['stage', 'event_visible'], ['error_class', 'event_not_found'], ['culprit', 'hawk']]))).toBe(1);
     expect(await read('hawk_e2e_last_status', { scenario: SEND })).toBe(0);
+    expect(await read('hawk_e2e_last_status_timestamp_seconds', { scenario: SEND })).toBe(seconds(FINISHED));
     expect(await read('hawk_e2e_last_run_timestamp_seconds', { scenario: SEND })).toBe(seconds(FINISHED));
   });
 
@@ -190,6 +202,7 @@ describe('onRunFinished', () => {
 
     expect(await read('hawk_e2e_runs_total', { status: 'skipped' })).toBe(1);
     expect(await read('hawk_e2e_last_status', { scenario: SEND })).toBe(1);
+    expect(await read('hawk_e2e_last_status_timestamp_seconds', { scenario: SEND })).toBe(seconds(FINISHED));
     expect(await read('hawk_e2e_last_run_timestamp_seconds', { scenario: SEND })).toBe(seconds(later));
   });
 
@@ -430,8 +443,10 @@ describe('initialize', () => {
     metrics.initialize(history, [SEND, NOTIFY], () => INTERVAL_MS);
 
     expect(await read('hawk_e2e_last_status', { scenario: SEND })).toBe(1);
+    expect(await read('hawk_e2e_last_status_timestamp_seconds', { scenario: SEND })).toBe(seconds(FINISHED));
     expect(await read('hawk_e2e_last_run_timestamp_seconds', { scenario: SEND })).toBe(seconds('2026-03-10T10:10:05.000Z'));
     expect(await read('hawk_e2e_last_status', { scenario: NOTIFY })).toBe(0);
+    expect(await read('hawk_e2e_last_status_timestamp_seconds', { scenario: NOTIFY })).toBe(seconds('2026-03-10T09:00:05.000Z'));
     expect(await read('hawk_e2e_last_run_timestamp_seconds', { scenario: NOTIFY })).toBeUndefined();
   });
 

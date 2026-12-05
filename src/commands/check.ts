@@ -16,6 +16,7 @@ import { runNewProject } from '../scenarios/new-project/run.js';
 import { createdProjects } from '../storage/created-projects.js';
 import { openDatabase } from '../storage/database.js';
 import { createHistory } from '../storage/history.js';
+import { skippedForRuleWarmup } from '../storage/outcome.js';
 import { pendingProjects } from '../storage/pending-projects.js';
 import { runEndpointsProbe } from '../scenarios/endpoints-probe/run.js';
 import { runCheckNotification } from '../scenarios/check-notification/run.js';
@@ -86,16 +87,20 @@ function defaultDeps(config: Config, io: CheckIo, masking: MutableRedactor): Sce
  * @param result Result of the run.
  * @param io Output streams.
  * @param masking Redactor for the text of the failure.
- * @returns Exit code: 0 when the run is ok, 1 when it failed.
+ * @returns Exit code: 0 for success, 1 for a failure or a warmup skip.
  */
 function summarize(result: RunResult, io: CheckIo, masking: MutableRedactor): number {
+  if (skippedForRuleWarmup(result)) {
+    io.stderr('skipped: rule cache warmup\n');
+
+    return 1;
+  }
+
   if (result.status === 'ok') {
     const count = result.warnings.length;
-
-    const selfSkipped = result.stages.some(stage => stage.status === 'skipped' && stage.details?.reason === 'rule_cache_warmup');
     const head = count === 0 ? 'ok' : `ok (${String(count)} ${count === 1 ? 'warning' : 'warnings'})`;
 
-    io.stderr(`${head}${selfSkipped ? '; notification not checked: rule cache warmup' : ''}\n`);
+    io.stderr(`${head}\n`);
 
     return 0;
   }
@@ -360,7 +365,7 @@ const CHECKS: Readonly<Record<ScenarioName, CheckScenario>> = {
  * @param config Validated configuration.
  * @param io Output streams.
  * @param deps Replacements for the default dependencies, for tests.
- * @returns Exit code: 0 when the run is ok, 1 when it failed.
+ * @returns Exit code: 0 for success, 1 for a failure or a warmup skip.
  */
 export async function runCheckCommand(command: CheckCommand, config: Config, io: CheckIo, deps: Partial<TelegramDeliveryDeps> = {}): Promise<number> {
   const refusal = refusalWhileServing(config, deps.clock?.wallTime() ?? new Date());

@@ -48,14 +48,14 @@ function telegramField(telegram: TelegramState): RunTelegram {
 /**
  * Summarises the webhook of rule T.
  * @param final Counts after cleanup.
- * @param acceptedAtMs Monotonic time of the collector's answer.
+ * @param sendStartedAtMs Monotonic time when the event send started.
  * @returns Latency of the first POST and the unmatched count.
  */
-function notificationField(final: Arrivals, acceptedAtMs: number | undefined): RunNotification {
+function notificationField(final: Arrivals, sendStartedAtMs: number | undefined): RunNotification {
   const [first] = final.telegram;
 
   return { unmatched: final.unmatched,
-    ...first === undefined || acceptedAtMs === undefined ? {} : { telegram: { latencyMs: Math.round(first.atMs - acceptedAtMs) } } };
+    ...first === undefined || sendStartedAtMs === undefined ? {} : { telegram: { latencyMs: Math.round(first.atMs - sendStartedAtMs) } } };
 }
 
 /**
@@ -105,7 +105,7 @@ function decideRest(stages: readonly StageResult[], state: ScenarioState, notifi
 }
 
 /**
- * Decides the verdict when the message of Hawk did not come and the webhook of rule T did: the probe tells the worker from the rest of the chain.
+ * Reports a late Hawk notification, a successful direct probe, or a failed probe stage.
  * @param stages Recorded stages.
  * @param telegram State of the Telegram stages.
  * @returns The verdict, or undefined when the probe left no usable outcome.
@@ -119,7 +119,7 @@ function decideByProbe(stages: readonly StageResult[], telegram: TelegramState):
   }
 
   if (probe?.arrivedMs !== undefined) {
-    return failedVerdict('telegram_delivered', new CheckError('telegram_not_delivered', {}, { message: `Hawk formed the notification but its Telegram worker did not deliver it; a direct @codex_bot message arrived in ${String(probe.arrivedMs)} ms` }));
+    return failedVerdict('telegram_delivered', new CheckError('telegram_not_delivered', { detail: `a direct @codex_bot message arrived in ${String(probe.arrivedMs)} ms` }));
   }
 
   return probeStage?.status === 'failed' ? failedVerdict('telegram_probe', errorOf(probeStage)) : undefined;
@@ -139,7 +139,7 @@ function decideByProbe(stages: readonly StageResult[], telegram: TelegramState):
 export function decideTelegramVerdict(stages: readonly StageResult[], state: ScenarioState, notification: NotificationState, telegram: TelegramState, projectId: string): TelegramVerdict {
   const rest = {
     warnings: stageWarnings(stages),
-    ...notification.finalArrivals === undefined ? {} : { notification: notificationField(notification.finalArrivals, state.acceptedAtMs) },
+    ...notification.finalArrivals === undefined ? {} : { notification: notificationField(notification.finalArrivals, state.sendStartedAtMs) },
     ...telegram.found === undefined && telegram.probe === undefined ? {} : { telegram: telegramField(telegram) },
   };
   const stageOf = (name: StageName): StageResult | undefined => stages.find(stage => stage.name === name);

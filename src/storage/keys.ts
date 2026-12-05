@@ -13,7 +13,25 @@ export const NEW_PROJECT_KEY = 'new-project:created';
 export const NEW_PROJECT_PENDING_KEY = 'new-project:pending';
 
 /**
- * Names the key in `kv` that holds when the heartbeat first saw a scenario without a verdict.
+ * Names the key that keeps the highest run number after old history is removed.
+ * @param scenario Scenario whose runs are counted.
+ * @returns Key of the sequence counter in `kv`.
+ */
+export function runSequenceKey(scenario: ScenarioName): string {
+  return `run.sequence.${scenario}`;
+}
+
+/**
+ * Names the key that keeps the first planned run of a scenario across restarts.
+ * @param scenario Scenario still waiting for its first verdict.
+ * @returns Key of the planned time as an ISO timestamp.
+ */
+export function heartbeatFirstDueKey(scenario: ScenarioName): string {
+  return `heartbeat.firstDue.${scenario}`;
+}
+
+/**
+ * Names the legacy key that holds when the heartbeat first saw a scenario without a verdict.
  * @param scenario Scenario the key belongs to.
  * @returns Key of the first sighting, an ISO time kept until the scenario has a verdict.
  */

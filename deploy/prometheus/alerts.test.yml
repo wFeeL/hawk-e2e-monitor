@@ -4,6 +4,80 @@ rule_files:
 evaluation_interval: 30s
 
 tests:
+  # The Grafana status tile must only use fresh results from a reachable monitor.
+  - interval: 1m
+    input_series:
+      - series: 'up{job="monitor", instance="healthy"}'
+        values: "1x10"
+      - series: 'hawk_e2e_scenario_interval_seconds{job="monitor", instance="healthy", scenario="send-and-receive-event"}'
+        values: "60x10"
+      - series: 'hawk_e2e_last_status_timestamp_seconds{job="monitor", instance="healthy", scenario="send-and-receive-event"}'
+        values: "480x10"
+      - series: 'hawk_e2e_last_status{job="monitor", instance="healthy", scenario="send-and-receive-event"}'
+        values: "1x10"
+      - series: 'hawk_e2e_scenario_interval_seconds{job="monitor", instance="healthy", scenario="check-notification"}'
+        values: "60x10"
+      - series: 'hawk_e2e_last_status_timestamp_seconds{job="monitor", instance="healthy", scenario="check-notification"}'
+        values: "479x10"
+      - series: 'hawk_e2e_last_status{job="monitor", instance="healthy", scenario="check-notification"}'
+        values: "1x10"
+      - series: 'hawk_e2e_scenario_interval_seconds{job="monitor", instance="healthy", scenario="endpoints-probe"}'
+        values: "60x10"
+      - series: 'hawk_e2e_last_status_timestamp_seconds{job="monitor", instance="healthy", scenario="endpoints-probe"}'
+        values: "550x10"
+      - series: 'hawk_e2e_last_status{job="monitor", instance="healthy", scenario="endpoints-probe"}'
+        values: "0x10"
+      - series: 'hawk_e2e_scenario_interval_seconds{job="monitor", instance="healthy", scenario="telegram-delivery"}'
+        values: "60x10"
+      - series: 'up{job="monitor", instance="down"}'
+        values: "0x10"
+      - series: 'up{job="other-job", instance="down"}'
+        values: "1x10"
+      - series: 'hawk_e2e_scenario_interval_seconds{job="monitor", instance="down", scenario="send-and-receive-event"}'
+        values: "60x10"
+      - series: 'hawk_e2e_last_status_timestamp_seconds{job="monitor", instance="down", scenario="send-and-receive-event"}'
+        values: "550x10"
+      - series: 'hawk_e2e_last_status{job="monitor", instance="down", scenario="send-and-receive-event"}'
+        values: "1x10"
+      - series: 'up{job="monitor", instance="lost-scrape"}'
+        values: "1 0x9"
+      - series: 'hawk_e2e_scenario_interval_seconds{job="monitor", instance="lost-scrape", scenario="send-and-receive-event"}'
+        values: "60 stale"
+      - series: 'hawk_e2e_last_status_timestamp_seconds{job="monitor", instance="lost-scrape", scenario="send-and-receive-event"}'
+        values: "0 stale"
+      - series: 'hawk_e2e_last_status{job="monitor", instance="lost-scrape", scenario="send-and-receive-event"}'
+        values: "1 stale"
+      - series: 'up{job="monitor", instance="removed"}'
+        values: "1 stale"
+      - series: 'hawk_e2e_scenario_interval_seconds{job="monitor", instance="removed", scenario="send-and-receive-event"}'
+        values: "60 stale"
+      - series: 'hawk_e2e_last_status_timestamp_seconds{job="monitor", instance="removed", scenario="send-and-receive-event"}'
+        values: "0 stale"
+      - series: 'hawk_e2e_last_status{job="monitor", instance="removed", scenario="send-and-receive-event"}'
+        values: "1 stale"
+    promql_expr_test:
+      - expr: >-
+          (hawk_e2e_last_status and on (job, instance, scenario)
+          ((time() - hawk_e2e_last_status_timestamp_seconds) <= on (job, instance, scenario) (2 * hawk_e2e_scenario_interval_seconds))
+          and on (job, instance) (up == 1))
+          or on (job, instance, scenario) (0 * last_over_time(hawk_e2e_scenario_interval_seconds[24h]) - 1)
+        eval_time: 10m
+        exp_samples:
+          - labels: 'hawk_e2e_last_status{job="monitor", instance="healthy", scenario="send-and-receive-event"}'
+            value: 1
+          - labels: '{job="monitor", instance="healthy", scenario="check-notification"}'
+            value: -1
+          - labels: 'hawk_e2e_last_status{job="monitor", instance="healthy", scenario="endpoints-probe"}'
+            value: 0
+          - labels: '{job="monitor", instance="healthy", scenario="telegram-delivery"}'
+            value: -1
+          - labels: '{job="monitor", instance="down", scenario="send-and-receive-event"}'
+            value: -1
+          - labels: '{job="monitor", instance="lost-scrape", scenario="send-and-receive-event"}'
+            value: -1
+          - labels: '{job="monitor", instance="removed", scenario="send-and-receive-event"}'
+            value: -1
+
   - interval: 1m
     input_series:
       - series: 'up{job="monitor", instance="monitor:8090"}'

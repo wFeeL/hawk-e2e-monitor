@@ -4,13 +4,16 @@ import type { Config } from '../../src/config/load.js';
 import type { RunResult } from '../../src/engine/result.js';
 import { createRedactor } from '../../src/errors/redact.js';
 import type { ScenarioName } from '../../src/scenarios/names.js';
+import { systemClock } from '../../src/time/clock.js';
 import type { Clock } from '../../src/time/clock.js';
 import { abortedOutcome } from '../../src/storage/outcome.js';
 import { openDatabase } from '../../src/storage/database.js';
 import { createHistory } from '../../src/storage/history.js';
 import type { History } from '../../src/storage/history.js';
+import { heartbeatFirstDueKey, heartbeatFirstSeenKey } from '../../src/storage/keys.js';
 import type { RunOutcome, RunRow, RunWithResult } from '../../src/storage/types.js';
 import { testConfig } from '../support/config.js';
+import { tempDatabase } from '../support/database.js';
 import { createFakeClock } from '../support/fake-clock.js';
 import type { FakeClock } from '../support/fake-clock.js';
 import { memoryLogger } from '../support/logger.js';
@@ -81,6 +84,8 @@ interface SetupOptions {
   scenarios?: ScenarioName[];
   /** Interval between runs of a scenario. */
   intervalMs?: number;
+  /** Enables heartbeat scheduling without making network requests. */
+  heartbeat?: boolean;
   /** History to use; a fresh one by default. */
   history?: History;
   /** Clock to use. */
@@ -134,6 +139,10 @@ function setup(options: SetupOptions = {}): Setup {
     monitoring: { ...base.monitoring,
       scenarios: options.scenarios ?? [SEND, NOTIFY],
       intervalMs: options.intervalMs ?? INTERVAL_MS,
+      ...options.heartbeat === true
+        ? { heartbeat: { ...base.monitoring.heartbeat,
+            url: 'http://127.0.0.1:9/ping' } }
+        : {},
       staggerMs: STAGGER_MS } };
   const runners = { [SEND]: fakeRunner(clock, SEND),
     [NOTIFY]: fakeRunner(clock, NOTIFY),
@@ -162,7 +171,10 @@ function setup(options: SetupOptions = {}): Setup {
   ...options.deps });
 
   cleanups.push(async () => {
-    await scheduler.stop();
+    const stopping = scheduler.stop();
+
+    await clock.advance(config.shutdownTimeoutMs);
+    await stopping;
   });
 
   return { scheduler,
@@ -297,7 +309,10 @@ describe('schedule', () => {
     expect(callOf(first.runners[NOTIFY], 0).sequence).toBe(1);
     callOf(first.runners[SEND], 1).resolve();
     await settle(first.clock);
-    await first.scheduler.stop();
+    const stopping = first.scheduler.stop();
+
+    await first.clock.advance(first.config.shutdownTimeoutMs);
+    await stopping;
     // Past the interval, so the restart does not wait for the old schedule.
     await first.clock.advance(INTERVAL_MS);
 
@@ -442,6 +457,22 @@ describe('restart', () => {
     expect(runners[SEND].calls).toHaveLength(1);
   });
 
+  it('keeps the existing schedule when a prior scheduled run ended without a verdict', async () => {
+    const history = createHistory(openDatabase(':memory:'));
+
+    seedRow(history, 'ryyyyyyyyyyyyyyyy', INTERVAL_MS - 10_000, 'schedule', abortedOutcome('monitor_internal', {}, START.toISOString(), 1));
+    history.setKv(heartbeatFirstDueKey(SEND), START.toISOString());
+
+    const { scheduler, clock, runners } = setup({ history,
+      heartbeat: true });
+
+    scheduler.start();
+    await clock.advance(9999);
+    expect(runners[SEND].calls).toHaveLength(0);
+    await clock.advance(1);
+    expect(runners[SEND].calls).toHaveLength(1);
+  });
+
   it('does not let a manual run move the schedule', async () => {
     const history = createHistory(openDatabase(':memory:'));
 
@@ -532,7 +563,10 @@ describe('runNow after stop', () => {
 
     scheduler.start();
     await settle(clock);
-    await scheduler.stop();
+    const stopping = scheduler.stop();
+
+    callOf(runners[SEND], 0).resolve();
+    await stopping;
 
     const calls = runners[SEND].calls.length;
 
@@ -799,6 +833,196 @@ describe('warmup', () => {
 });
 
 describe('stop', () => {
+  it.each([false, true])('waits for the runner after the watchdog released its slot (replacement: %s)', async (replacement) => {
+    const { scheduler, clock, runners, history, finished } = setup({ scenarios: [SEND] });
+    const stopped = vi.fn();
+
+    scheduler.start();
+    await clock.advance(WATCHDOG_MS + CLEANUP_MS);
+
+    const abandoned = callOf(runners[SEND], 0);
+
+    expect(scheduler.activeRunIds().size).toBe(0);
+    expect(history.get(abandoned.runId)?.errorClass).toBe('run_hung');
+
+    if (replacement) {
+      expect(scheduler.runNow(SEND, 'manual').started).toBe(true);
+    }
+
+    const stopping = scheduler.stop().then(stopped);
+
+    await settle(clock);
+
+    if (replacement) {
+      callOf(runners[SEND], 1).resolve();
+      await settle(clock);
+    }
+
+    expect(stopped).not.toHaveBeenCalled();
+    expect(scheduler.runNow(SEND, 'manual')).toEqual({ started: false,
+      stopped: true });
+
+    abandoned.resolve();
+    await stopping;
+
+    expect(history.get(abandoned.runId)?.errorClass).toBe('run_hung');
+    expect(finished.filter(item => item.row.runId === abandoned.runId)).toHaveLength(1);
+  });
+
+  it('does not wait for SQLite locks during either shutdown write pass', async () => {
+    const database = await tempDatabase();
+    const db = openDatabase(database.path);
+    const locker = openDatabase(database.path);
+    const real = createHistory(db);
+    const initial: unknown[] = [];
+    const final: unknown[] = [];
+
+    db.exec('PRAGMA busy_timeout = 10');
+
+    const scenarios = [SEND, NOTIFY, PROBE] as const;
+    const { scheduler, clock, runners, finished } = setup({ scenarios: [...scenarios],
+      history: { ...real,
+        finishRun: (id, outcome) => {
+          initial.push(db.prepare('PRAGMA busy_timeout').get()?.timeout);
+          real.finishRun(id, outcome);
+        },
+        saveFinishedRun: (start, outcome) => {
+          final.push(db.prepare('PRAGMA busy_timeout').get()?.timeout);
+          real.saveFinishedRun(start, outcome);
+        } } });
+
+    cleanups.push(async () => {
+      locker.close();
+      real.close();
+      await database.remove();
+    });
+
+    for (const scenario of scenarios) {
+      expect(scheduler.runNow(scenario, 'manual').started).toBe(true);
+    }
+
+    locker.exec('BEGIN IMMEDIATE');
+
+    const stopping = scheduler.stop();
+
+    await settle(clock);
+
+    for (const scenario of scenarios) {
+      callOf(runners[scenario], 0).resolve();
+    }
+
+    await stopping;
+    expect(initial).toEqual([0, 0, 0]);
+    expect(final).toEqual([0, 0, 0]);
+    expect(finished.map(item => item.row.errorClass)).toEqual(['monitor_stopped', 'monitor_stopped', 'monitor_stopped']);
+    expect(db.prepare('PRAGMA busy_timeout').get()?.timeout).toBe(10);
+  });
+
+  it('subtracts the time spent recording cancellation from the shutdown wait', async () => {
+    const fake = createFakeClock({ wall: START });
+    let writingMs = 0;
+    const clock = { ...fake,
+      monotonicMs: () => fake.monotonicMs() + writingMs };
+    const real = createHistory(openDatabase(':memory:'));
+    const stopped = vi.fn();
+    const { scheduler, config } = setup({ clock,
+      scenarios: [SEND],
+      history: { ...real,
+        finishRun: (id, outcome) => {
+          writingMs = 100;
+          real.finishRun(id, outcome);
+        } } });
+
+    expect(scheduler.runNow(SEND, 'manual').started).toBe(true);
+    void scheduler.stop().then(stopped);
+
+    await fake.advance(config.shutdownTimeoutMs - 101);
+    expect(stopped).not.toHaveBeenCalled();
+    await fake.advance(1);
+    expect(stopped).toHaveBeenCalledOnce();
+  });
+
+  it('saves pending results if SQLite recovers before the scheduler stops', async () => {
+    const real = createHistory(openDatabase(':memory:'));
+    let healthy = false;
+    const { scheduler, clock, runners, finished } = setup({ scenarios: [SEND],
+      history: { ...real,
+        finishRun: (runId, outcome) => {
+          if (!healthy) {
+            throw new Error('disk full');
+          }
+
+          real.finishRun(runId, outcome);
+        },
+        saveFinishedRun: (start, outcome) => {
+          if (!healthy) {
+            throw new Error('disk full');
+          }
+
+          real.saveFinishedRun(start, outcome);
+        } } });
+
+    scheduler.start();
+    await settle(clock);
+
+    const call = callOf(runners[SEND], 0);
+
+    call.resolve({ stages: [stageFixture('event_visible', 'ok', 15)] });
+    await settle(clock);
+    expect(real.get(call.runId)?.status).toBe('running');
+
+    healthy = true;
+    await scheduler.stop();
+
+    expect(real.get(call.runId)).toMatchObject({ status: 'ok',
+      stages: [{ name: 'event_visible',
+        durationMs: 15 }] });
+    expect(finished).toHaveLength(1);
+    expect(runners[SEND].calls).toHaveLength(1);
+  });
+
+  it('waits for cleanup during graceful shutdown within the shutdown budget', async () => {
+    const { scheduler, clock, runners } = setup({ scenarios: [SEND] });
+    const stopped = vi.fn();
+
+    scheduler.start();
+    await settle(clock);
+
+    const call = callOf(runners[SEND], 0);
+    const stopping = scheduler.stop().then(stopped);
+
+    await settle(clock);
+    expect(call.signal.aborted).toBe(true);
+    expect(stopped).not.toHaveBeenCalled();
+
+    call.resolve();
+    await stopping;
+    expect(stopped).toHaveBeenCalledOnce();
+    expect(clock.pending()).toBe(0);
+  });
+
+  it('uses the shutdown budget when a cancelled runner never settles', async () => {
+    const { scheduler, clock, config, runners, history } = setup({ scenarios: [SEND] });
+    const stopped = vi.fn();
+
+    scheduler.start();
+    await settle(clock);
+
+    const call = callOf(runners[SEND], 0);
+    const stopping = scheduler.stop().then(stopped);
+
+    await clock.advance(config.shutdownTimeoutMs - 1);
+    expect(stopped).not.toHaveBeenCalled();
+    expect(rowOf(history, call.runId)).toMatchObject({ status: 'aborted',
+      errorClass: 'monitor_stopped' });
+
+    await clock.advance(1);
+    await stopping;
+    expect(stopped).toHaveBeenCalledOnce();
+    expect(scheduler.activeRunIds().size).toBe(0);
+    expect(clock.pending()).toBe(0);
+  });
+
   it('records monitor_stopped for running runs, aborts their signal and ignores their late result', async () => {
     const { scheduler, clock, runners, history, finished } = setup({ scenarios: [SEND] });
 
@@ -807,14 +1031,16 @@ describe('stop', () => {
 
     const call = callOf(runners[SEND], 0);
 
-    await scheduler.stop();
+    const stopping = scheduler.stop();
+
+    await settle(clock);
     expect(call.signal.aborted).toBe(true);
     expect(rowOf(history, call.runId)).toMatchObject({ status: 'aborted',
       errorClass: 'monitor_stopped' });
     expect(finished.at(-1)?.row.errorClass).toBe('monitor_stopped');
 
     call.resolve();
-    await settle(clock);
+    await stopping;
     expect(rowOf(history, call.runId).errorClass).toBe('monitor_stopped');
     expect(clock.pending()).toBe(0);
     await clock.advance(INTERVAL_MS * 2);
@@ -844,6 +1070,95 @@ describe('stop', () => {
 });
 
 describe('first run gate', () => {
+  it.each(['saved', 'legacy'] as const)('resumes the initial first-tick wait from the %s heartbeat deadline', async (kind) => {
+    const history = createHistory(openDatabase(':memory:'));
+    const firstDue = START.getTime() + 5000;
+
+    if (kind === 'saved') {
+      history.setKv(heartbeatFirstDueKey(NOTIFY), new Date(firstDue).toISOString());
+    } else {
+      history.setKv(heartbeatFirstSeenKey(NOTIFY), new Date(firstDue - STAGGER_MS).toISOString());
+    }
+
+    const { scheduler, clock, runners } = setup({ history,
+      heartbeat: true });
+
+    scheduler.start();
+    await clock.advance(4999);
+    expect(runners[NOTIFY].calls).toHaveLength(0);
+    await clock.advance(1);
+    expect(runners[NOTIFY].calls).toHaveLength(1);
+    expect(scheduler.firstDueAt(NOTIFY)).toBe(firstDue);
+  });
+
+  it.each([false, true])('uses the same saved first schedule from the same history with heartbeat enabled or disabled (enabled: %s)', async (heartbeat) => {
+    const history = createHistory(openDatabase(':memory:'));
+    const firstDue = START.getTime() + 5000;
+
+    history.setKv(heartbeatFirstDueKey(NOTIFY), new Date(firstDue).toISOString());
+
+    const { scheduler, clock, runners } = setup({ history,
+      heartbeat });
+
+    scheduler.start();
+    await clock.advance(4999);
+    expect(runners[NOTIFY].calls).toHaveLength(0);
+    await clock.advance(1);
+    expect(runners[NOTIFY].calls).toHaveLength(1);
+    expect(scheduler.firstDueAt(NOTIFY)).toBe(firstDue);
+  });
+
+  it('writes and clears first-deadline keys without a heartbeat URL', async () => {
+    const history = createHistory(openDatabase(':memory:'));
+    const firstDue = START.getTime() + 5000;
+
+    history.setKv(heartbeatFirstSeenKey(NOTIFY), new Date(firstDue - STAGGER_MS).toISOString());
+    history.setKv(heartbeatFirstDueKey('sourcemaps'), START.toISOString());
+    history.setKv(heartbeatFirstSeenKey('sourcemaps'), START.toISOString());
+
+    const { scheduler, clock, runners } = setup({ history });
+
+    scheduler.start();
+    expect(history.getKv(heartbeatFirstDueKey(SEND))).toBe(START.toISOString());
+    expect(history.getKv(heartbeatFirstDueKey(NOTIFY))).toBe(new Date(firstDue).toISOString());
+    expect(history.getKv(heartbeatFirstSeenKey(NOTIFY))).toBeUndefined();
+    expect(history.getKv(heartbeatFirstDueKey('sourcemaps'))).toBeUndefined();
+    expect(history.getKv(heartbeatFirstSeenKey('sourcemaps'))).toBeUndefined();
+
+    callOf(runners[SEND], 0).resolve();
+    await settle(clock);
+
+    expect(history.getKv(heartbeatFirstDueKey(SEND))).toBeUndefined();
+  });
+
+  it('moves the saved deadline earlier when the configured initial wait is shortened', async () => {
+    const history = createHistory(openDatabase(':memory:'));
+    const planned = START.getTime() + STAGGER_MS;
+
+    history.setKv(heartbeatFirstDueKey(NOTIFY), new Date(planned + STAGGER_MS).toISOString());
+
+    const { scheduler, clock, runners } = setup({ history });
+
+    scheduler.start();
+    await clock.advance(STAGGER_MS);
+
+    expect(runners[NOTIFY].calls).toHaveLength(1);
+    expect(scheduler.firstDueAt(NOTIFY)).toBe(planned);
+    expect(history.getKv(heartbeatFirstDueKey(NOTIFY))).toBe(new Date(planned).toISOString());
+  });
+
+  it('reports the wall time of each planned first tick before the stagger has elapsed', async () => {
+    const { scheduler, clock } = setup({ scenarios: [SEND, NOTIFY] });
+
+    expect(scheduler.firstDueAt(SEND)).toBeUndefined();
+    scheduler.start();
+    expect(scheduler.firstDueAt(SEND)).toBe(START.getTime());
+    expect(scheduler.firstDueAt(NOTIFY)).toBe(START.getTime() + STAGGER_MS);
+
+    await clock.advance(STAGGER_MS);
+    expect(scheduler.firstDueAt(NOTIFY)).toBe(START.getTime() + STAGGER_MS);
+  });
+
   it('waits for beforeFirstRun, and a rejection is logged and ignored', async () => {
     const { scheduler, clock, runners, logger } = setup({ scenarios: [NOTIFY],
       deps: { beforeFirstRun: { [NOTIFY]: async () => Promise.reject(new Error('tunnel is down')) } } });
@@ -874,7 +1189,7 @@ describe('health', () => {
   const THRESHOLD_MS = INTERVAL_MS + WATCHDOG_MS;
 
   it('is false before the start and after the stop', async () => {
-    const { scheduler, clock } = setup({ scenarios: [SEND] });
+    const { scheduler, clock, runners } = setup({ scenarios: [SEND] });
 
     expect(scheduler.health()).toEqual({ scheduler: false,
       storage: true,
@@ -882,7 +1197,10 @@ describe('health', () => {
     scheduler.start();
     await settle(clock);
     expect(scheduler.healthy()).toBe(true);
-    await scheduler.stop();
+    const stopping = scheduler.stop();
+
+    callOf(runners[SEND], 0).resolve();
+    await stopping;
     expect(scheduler.health().scheduler).toBe(false);
   });
 
@@ -972,6 +1290,10 @@ describe('storage failure', () => {
       finishRun: (runId, outcome) => {
         check();
         history.finishRun(runId, outcome);
+      },
+      saveFinishedRun: (start, outcome) => {
+        check();
+        history.saveFinishedRun(start, outcome);
       },
       recordSkip: (skip) => {
         check();
@@ -1077,7 +1399,7 @@ describe('storage failure', () => {
 
         real.finishRun(runId, outcome);
       } };
-    const { scheduler, clock, runners, logger } = setup({ scenarios: [SEND],
+    const { scheduler, clock, runners } = setup({ scenarios: [SEND],
       history });
 
     scheduler.start();
@@ -1091,7 +1413,6 @@ describe('storage failure', () => {
     await clock.advance(INTERVAL_MS);
     expect(rowOf(real, 'raaaaaaaaaaaaaaa').status).toBe('aborted');
     expect(scheduler.health().storage).toBe(true);
-    expect(logger.lines.some(line => line.msg === 'history write no longer needed')).toBe(true);
   });
 
   it('a failing nextSequence falls back to a counter in memory', async () => {
@@ -1137,6 +1458,66 @@ describe('a scenario that stays busy', () => {
 });
 
 describe('sequence while the history cannot be written', () => {
+  it('keeps the seeded sequence if SQLite goes away while the first tick waits', async () => {
+    const real = createHistory(openDatabase(':memory:'));
+    let healthy = true;
+
+    real.startRun({ runId: 'earlier',
+      scenario: SEND,
+      sequence: 7,
+      trigger: 'schedule',
+      startedAt: new Date(START.getTime() - INTERVAL_MS - 1000).toISOString() });
+    real.finishRun('earlier', { status: 'ok',
+      finishedAt: new Date(START.getTime() - INTERVAL_MS).toISOString(),
+      durationMs: 1000,
+      degraded: [] });
+
+    const { scheduler, clock, runners } = setup({ scenarios: [NOTIFY, SEND],
+      history: { ...real,
+        nextSequence: (scenario) => {
+          if (!healthy) {
+            throw new Error('disk full');
+          }
+
+          return real.nextSequence(scenario);
+        },
+        startRun: (start) => {
+          if (!healthy) {
+            throw new Error('disk full');
+          }
+
+          real.startRun(start);
+        } } });
+
+    scheduler.start();
+    healthy = false;
+    await clock.advance(STAGGER_MS);
+
+    expect(callOf(runners[SEND], 0).sequence).toBe(8);
+  });
+
+  it('does not consume a sequence number for an overlap when SQLite cannot supply one', async () => {
+    const real = createHistory(openDatabase(':memory:'));
+    const { scheduler, clock, runners } = setup({ scenarios: [SEND],
+      intervalMs: 1000,
+      history: { ...real,
+        nextSequence: () => {
+          throw new Error('disk full');
+        } } });
+
+    scheduler.start();
+    await settle(clock);
+    await clock.advance(1000);
+
+    expect(real.list({ scenario: SEND,
+      limit: 1 })[0]).toMatchObject({ status: 'skipped',
+      skipReason: 'overlap',
+      sequence: 2 });
+    callOf(runners[SEND], 0).resolve();
+    await clock.advance(1000);
+    expect(callOf(runners[SEND], 1).sequence).toBe(2);
+  });
+
   it('keeps counting runs when startRun fails, so the transport still alternates', async () => {
     const control = { broken: true };
     const real = createHistory(openDatabase(':memory:'));
@@ -1167,44 +1548,99 @@ describe('sequence while the history cannot be written', () => {
   });
 });
 
-/** A history whose start write fails, with its spies. */
-interface FailingStart {
-  /** The wrapped history. */
-  history: History;
-  /** Spy on `finishRun`. */
-  finishRun: ReturnType<typeof vi.fn<History['finishRun']>>;
-}
-
 describe('a run whose start was not written', () => {
+  it('recovers a finished run whose start was never stored', async () => {
+    const db = openDatabase(':memory:');
+    const history = createHistory(db);
+
+    db.exec(`CREATE TRIGGER blocked_starts BEFORE INSERT ON runs WHEN NEW.scenario = 'check-notification'
+      BEGIN SELECT RAISE(ABORT, 'disk full'); END`);
+
+    const { scheduler, clock, runners, finished } = setup({ scenarios: [NOTIFY, PROBE],
+      history,
+      deps: { intervalOf: scenario => scenario === NOTIFY ? 24 * 3_600_000 : 90_000 } });
+
+    scheduler.start();
+    await settle(clock);
+
+    const call = callOf(runners[NOTIFY], 0);
+
+    call.resolve({ stages: [stageFixture('event_visible', 'ok', 15)] });
+    await settle(clock);
+    expect(history.get(call.runId)).toBeUndefined();
+    expect(scheduler.failures()).toBe(2);
+
+    db.exec('DROP TRIGGER blocked_starts');
+    await clock.advance(STAGGER_MS);
+
+    expect(history.get(call.runId)).toMatchObject({ runId: call.runId,
+      scenario: NOTIFY,
+      sequence: 1,
+      status: 'ok',
+      stages: [{ name: 'event_visible',
+        status: 'ok',
+        durationMs: 15 }] });
+    expect(scheduler.health().storage).toBe(true);
+
+    callOf(runners[PROBE], 0).resolve();
+    await clock.advance(90_000);
+
+    expect(history.list({ scenario: NOTIFY,
+      limit: 10 })).toHaveLength(1);
+    expect(runners[NOTIFY].calls).toHaveLength(1);
+    expect(finished.filter(entry => entry.row.runId === call.runId)).toHaveLength(1);
+  });
+
+  it('keeps storage unhealthy when another scenario writes successfully but retrying the missing run still fails', async () => {
+    const db = openDatabase(':memory:');
+    const history = createHistory(db);
+
+    db.exec(`CREATE TRIGGER blocked_starts BEFORE INSERT ON runs WHEN NEW.scenario = 'check-notification'
+      BEGIN SELECT RAISE(ABORT, 'disk full'); END`);
+
+    const { scheduler, clock, runners } = setup({ scenarios: [NOTIFY, PROBE],
+      history });
+
+    scheduler.start();
+    await settle(clock);
+    callOf(runners[NOTIFY], 0).resolve();
+    await settle(clock);
+    await clock.advance(STAGGER_MS);
+
+    expect(history.get(callOf(runners[PROBE], 0).runId)?.status).toBe('running');
+    expect(scheduler.health().storage).toBe(false);
+  });
+
   /**
-   * Wraps a history whose `startRun` fails a number of times.
+   * Wraps a history whose start and recovery writes can fail.
    * @param real History to wrap.
    * @param failures Number of failing calls, `Infinity` for all.
-   * @returns The wrapped history and the spy on `finishRun`.
+   * @returns The wrapped history.
    */
-  function failingStart(real: History, failures: number): FailingStart {
+  function failingStart(real: History, failures: number): History {
     let calls = 0;
-    const finishRun = vi.fn<History['finishRun']>((runId, outcome) => {
-      real.finishRun(runId, outcome);
-    });
+    const check = (): void => {
+      calls += 1;
 
-    return { history: { ...real,
+      if (calls <= failures) {
+        throw new Error('disk full');
+      }
+    };
+
+    return { ...real,
       startRun: (start) => {
-        calls += 1;
-
-        if (calls <= failures) {
-          throw new Error('disk full');
-        }
-
+        check();
         real.startRun(start);
       },
-      finishRun },
-    finishRun };
+      saveFinishedRun: (start, outcome) => {
+        check();
+        real.saveFinishedRun(start, outcome);
+      } };
   }
 
   it('is written whole at its end', async () => {
     const real = createHistory(openDatabase(':memory:'));
-    const { history } = failingStart(real, 1);
+    const history = failingStart(real, 1);
     const { scheduler, clock, runners, finished } = setup({ scenarios: [SEND],
       history });
 
@@ -1228,7 +1664,7 @@ describe('a run whose start was not written', () => {
 
   it('is reported from memory when the start cannot be written at the end either', async () => {
     const real = createHistory(openDatabase(':memory:'));
-    const { history, finishRun } = failingStart(real, Infinity);
+    const history = failingStart(real, Infinity);
     const { scheduler, clock, runners, finished } = setup({ scenarios: [SEND],
       history });
 
@@ -1241,7 +1677,7 @@ describe('a run whose start was not written', () => {
     expect(finished[0]?.row).toMatchObject({ id: 0,
       status: 'ok' });
     expect(scheduler.health().storage).toBe(false);
-    expect(finishRun).not.toHaveBeenCalled();
+    expect(real.get(callOf(runners[SEND], 0).runId)).toBeUndefined();
     expect(scheduler.failures()).toBe(2);
     await clock.advance(INTERVAL_MS);
     expect(callOf(runners[SEND], 1).sequence).toBe(callOf(runners[SEND], 0).sequence + 1);
@@ -1249,7 +1685,7 @@ describe('a run whose start was not written', () => {
 
   it('keeps the result in the row built in memory, for the listener and for done', async () => {
     const real = createHistory(openDatabase(':memory:'));
-    const { history } = failingStart(real, Infinity);
+    const history = failingStart(real, Infinity);
     const { scheduler, clock, runners, finished } = setup({ scenarios: [SEND],
       history });
     const started = scheduler.runNow(SEND, 'manual');
@@ -1269,7 +1705,7 @@ describe('a run whose start was not written', () => {
 
   it('stopped before its start was written is recorded as monitor_stopped', async () => {
     const real = createHistory(openDatabase(':memory:'));
-    const { history } = failingStart(real, 1);
+    const history = failingStart(real, 1);
     const { scheduler, clock, runners } = setup({ scenarios: [SEND],
       history });
 
@@ -1278,7 +1714,10 @@ describe('a run whose start was not written', () => {
 
     const call = callOf(runners[SEND], 0);
 
-    await scheduler.stop();
+    const stopping = scheduler.stop();
+
+    call.resolve();
+    await stopping;
     expect(rowOf(real, call.runId).errorClass).toBe('monitor_stopped');
   });
 });
@@ -1448,15 +1887,16 @@ describe('warmup streak', () => {
    * @param history History to write to.
    * @param index Order of the run, oldest first.
    * @param outcome How it ended.
+   * @param trigger How the run started.
    */
-  function seedRun(history: History, index: number, outcome: Omit<RunOutcome, 'durationMs' | 'finishedAt'>): void {
+  function seedRun(history: History, index: number, outcome: Omit<RunOutcome, 'durationMs' | 'finishedAt'>, trigger: RunRow['trigger'] = 'schedule'): void {
     const runId = `r${String(index).repeat(16)}`;
-    const startedAt = new Date(START.getTime() - (10 - index) * INTERVAL_MS - 2000).toISOString();
+    const startedAt = new Date(START.getTime() - (20 - index) * INTERVAL_MS - 2000).toISOString();
 
     history.startRun({ runId,
       scenario: NOTIFY,
       sequence: index,
-      trigger: 'schedule',
+      trigger,
       startedAt });
     history.finishRun(runId, { ...outcome,
       finishedAt: startedAt,
@@ -1467,15 +1907,39 @@ describe('warmup streak', () => {
     skipReason: 'rule_cache_warmup',
     degraded: [] };
 
-  it('three warmup skips in a row, scheduled and manual mixed, make the third failed provisioning_unstable', async () => {
+  it('only counts the scheduled warmup skip when two manual runs are skipped in the same window', async () => {
+    const parts = setup({ scenarios: [NOTIFY] });
+
+    parts.scheduler.start();
+    await settle(parts.clock);
+    expect(await skipCall(parts, 0)).toMatchObject({ status: 'skipped',
+      trigger: 'schedule' });
+
+    for (const index of [1, 2]) {
+      await manualRun(parts);
+      expect(await skipCall(parts, index)).toMatchObject({ status: 'skipped',
+        trigger: 'manual',
+        skipReason: 'rule_cache_warmup' });
+    }
+
+    await parts.clock.advance(21_000);
+    expect(await skipCall(parts, 3)).toMatchObject({ status: 'skipped',
+      trigger: 'schedule' });
+
+    await parts.clock.advance(21_000);
+    expect(await skipCall(parts, 4)).toMatchObject({ status: 'failed',
+      trigger: 'schedule',
+      errorClass: 'provisioning_unstable' });
+  });
+
+  it('three scheduled warmup skips in a row make the third failed provisioning_unstable', async () => {
     const parts = setup({ scenarios: [NOTIFY] });
 
     parts.scheduler.start();
     await settle(parts.clock);
     expect(await skipCall(parts, 0)).toMatchObject({ status: 'skipped' });
-    await manualRun(parts);
+    await parts.clock.advance(21_000);
     expect(await skipCall(parts, 1)).toMatchObject({ status: 'skipped' });
-    // The scheduled run that the first skip moved.
     await parts.clock.advance(21_000);
 
     const third = await skipCall(parts, 2);
@@ -1511,14 +1975,14 @@ describe('warmup streak', () => {
     parts.scheduler.start();
     await settle(parts.clock);
     await skipCall(parts, 0);
-    await manualRun(parts);
+    await parts.clock.advance(21_000);
     await skipCall(parts, 1);
-    await manualRun(parts);
+    await parts.clock.advance(21_000);
     callOf(parts.runners[NOTIFY], 2).resolve({ scenario: NOTIFY });
     await settle(parts.clock);
-    await manualRun(parts);
+    await parts.clock.advance(INTERVAL_MS);
     await skipCall(parts, 3);
-    await manualRun(parts);
+    await parts.clock.advance(21_000);
 
     expect(await skipCall(parts, 4)).toMatchObject({ status: 'skipped' });
     expect(parts.history.list({ scenario: NOTIFY,
@@ -1531,15 +1995,17 @@ describe('warmup streak', () => {
     parts.scheduler.start();
     await settle(parts.clock);
     await skipCall(parts, 0);
+    await parts.clock.advance(21_000);
+    await skipCall(parts, 1);
     await manualRun(parts);
-    // The tick that the first skip moved finds the manual run going.
+    // The tick that the second skip moved finds the manual run going.
     await parts.clock.advance(21_000);
     expect(parts.history.list({ scenario: NOTIFY,
       limit: 10 }).some(row => row.skipReason === 'overlap')).toBe(true);
-    await skipCall(parts, 1);
-    await manualRun(parts);
+    await skipCall(parts, 2);
+    await parts.clock.advance(INTERVAL_MS);
 
-    expect(await skipCall(parts, 2)).toMatchObject({ status: 'failed',
+    expect(await skipCall(parts, 3)).toMatchObject({ status: 'failed',
       errorClass: 'provisioning_unstable' });
   });
 
@@ -1549,12 +2015,12 @@ describe('warmup streak', () => {
     parts.scheduler.start();
     await settle(parts.clock);
     await skipCall(parts, 0);
-    await manualRun(parts);
+    await parts.clock.advance(21_000);
     await skipCall(parts, 1);
-    await manualRun(parts);
+    await parts.clock.advance(21_000);
     callOf(parts.runners[NOTIFY], 2).reject(new Error('boom'));
     await settle(parts.clock);
-    await manualRun(parts);
+    await parts.clock.advance(INTERVAL_MS);
 
     expect(await skipCall(parts, 3)).toMatchObject({ status: 'skipped' });
   });
@@ -1586,11 +2052,11 @@ describe('warmup streak', () => {
     parts.scheduler.start();
     await settle(parts.clock);
     await skipCall(parts, 0);
-    await manualRun(parts);
+    await parts.clock.advance(21_000);
     await skipCall(parts, 1);
-    await manualRun(parts);
+    await parts.clock.advance(21_000);
     await skipCall(parts, 2);
-    await manualRun(parts);
+    await parts.clock.advance(INTERVAL_MS);
 
     const fourth = await skipCall(parts, 3);
 
@@ -1604,6 +2070,27 @@ describe('warmup streak', () => {
 
     seedRun(history, 1, SEEDED_SKIP);
     seedRun(history, 2, SEEDED_SKIP);
+
+    const parts = setup({ scenarios: [NOTIFY],
+      history });
+
+    parts.scheduler.start();
+    await settle(parts.clock);
+
+    expect(await skipCall(parts, 0)).toMatchObject({ status: 'failed',
+      errorClass: 'provisioning_unstable' });
+  });
+
+  it('uses the scheduled rows to restore the streak even after many manual runs', async () => {
+    const history = createHistory(openDatabase(':memory:'));
+
+    seedRun(history, 1, SEEDED_SKIP);
+    seedRun(history, 2, SEEDED_SKIP);
+
+    for (let index = 3; index <= 12; index += 1) {
+      seedRun(history, index, { status: 'ok',
+        degraded: [] }, 'manual');
+    }
 
     const parts = setup({ scenarios: [NOTIFY],
       history });
@@ -1669,16 +2156,14 @@ describe('warmup streak', () => {
     parts.scheduler.start();
     await settle(parts.clock);
     await skipCall(parts, 0);
-    await manualRun(parts);
+    await parts.clock.advance(21_000);
     await skipCall(parts, 1);
     // This run never settles; the watchdog ends it.
-    await manualRun(parts);
+    await parts.clock.advance(21_000);
     await parts.clock.advance(WATCHDOG_MS + 1);
     expect(parts.history.list({ scenario: NOTIFY,
       limit: 10 }).some(row => row.errorClass === 'run_hung')).toBe(true);
-    // The scenario stays busy while the cleanup of the abandoned run may still be going.
-    await parts.clock.advance(CLEANUP_MS);
-    await manualRun(parts);
+    await parts.clock.advance(INTERVAL_MS - WATCHDOG_MS - 1);
 
     expect(await skipCall(parts, 3)).toMatchObject({ status: 'skipped' });
   });
@@ -1809,6 +2294,22 @@ describe('first tick', () => {
     await clock.advance(600_000);
     expect(exit).not.toHaveBeenCalled();
     expect(calls.get(PROBE) ?? 0).toBeGreaterThanOrEqual(1);
+  });
+
+  it('does not start a later scenario early when its stagger exceeds the native timer limit', async () => {
+    vi.useFakeTimers({ fakeNodeBuiltins: true });
+
+    const { scheduler, calls } = instant([SEND, NOTIFY, PROBE], 1_100_000_000, systemClock);
+
+    try {
+      scheduler.start();
+      await vi.advanceTimersByTimeAsync(10);
+      expect(calls.get(SEND)).toBe(1);
+      expect(calls.has(PROBE)).toBe(false);
+    } finally {
+      await scheduler.stop();
+      vi.useRealTimers();
+    }
   });
 
   it('still exits when the first tick of a scenario never comes', async () => {

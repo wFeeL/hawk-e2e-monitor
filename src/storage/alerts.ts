@@ -36,6 +36,12 @@ export interface AlertStore {
    */
   pendingAlerts(now: string, limit: number): OutboxRow[];
   /**
+   * Lists the front of the outbox, including rows in backoff.
+   * @param limit Most rows to return.
+   * @returns Unsent, undropped rows ordered by creation time and id.
+   */
+  unsentAlerts(limit: number): OutboxRow[];
+  /**
    * Records a delivery attempt and counts it.
    * @param id Row id.
    * @param update What came of it.
@@ -129,17 +135,22 @@ export function createAlertStore(sql: Sql): AlertStore {
     });
   };
 
-  const pendingAlerts: AlertStore['pendingAlerts'] = (now, limit) => {
-    return all('SELECT * FROM alert_outbox WHERE sent_at IS NULL AND dropped_at IS NULL AND next_attempt_at <= ? ORDER BY created_at, id LIMIT ?', now, limit)
-      .map(row => compact<OutboxRow>({ id: num(row, 'id') ?? 0,
-        scenario: required(row, 'scenario') as ScenarioName,
-        runId: text(row, 'run_id'),
-        text: required(row, 'text'),
-        createdAt: required(row, 'created_at'),
-        attempts: num(row, 'attempts') ?? 0,
-        rejections: num(row, 'rejections') ?? 0,
-        nextAttemptAt: required(row, 'next_attempt_at') }));
-  };
+  const outboxOf = (row: SqlRow): OutboxRow => compact<OutboxRow>({ id: num(row, 'id') ?? 0,
+    scenario: required(row, 'scenario') as ScenarioName,
+    runId: text(row, 'run_id'),
+    text: required(row, 'text'),
+    createdAt: required(row, 'created_at'),
+    attempts: num(row, 'attempts') ?? 0,
+    rejections: num(row, 'rejections') ?? 0,
+    nextAttemptAt: required(row, 'next_attempt_at') });
+
+  const pendingAlerts: AlertStore['pendingAlerts'] = (now, limit) => all(
+    'SELECT * FROM alert_outbox WHERE sent_at IS NULL AND dropped_at IS NULL AND next_attempt_at <= ? ORDER BY created_at, id LIMIT ?', now, limit
+  ).map(outboxOf);
+
+  const unsentAlerts: AlertStore['unsentAlerts'] = limit => all(
+    'SELECT * FROM alert_outbox WHERE sent_at IS NULL AND dropped_at IS NULL ORDER BY created_at, id LIMIT ?', limit
+  ).map(outboxOf);
 
   const alertAttempt: AlertStore['alertAttempt'] = (id, update) => {
     run('UPDATE alert_outbox SET attempts = attempts + 1, sent_at = COALESCE(?, sent_at), next_attempt_at = COALESCE(?, next_attempt_at), dropped_at = COALESCE(?, dropped_at), last_error = COALESCE(?, last_error) WHERE id = ?',
@@ -161,6 +172,7 @@ export function createAlertStore(sql: Sql): AlertStore {
     saveAlert,
     probeAlertStorage,
     pendingAlerts,
+    unsentAlerts,
     alertAttempt,
     alertRejected,
     oldestUnsentAlert,

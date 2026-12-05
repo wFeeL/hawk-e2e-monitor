@@ -69,6 +69,16 @@ function degradationOf(result: RunResult, context: OutcomeContext): DegradedCode
 }
 
 /**
+ * Tells whether notification verification was skipped while Hawk reloaded its rule cache.
+ * @param result Finished run.
+ * @returns True when the skipped notification stage is the run's verdict.
+ */
+export function skippedForRuleWarmup(result: RunResult): boolean {
+  return result.status === 'ok' && result.stages.some(stage => stage.name === 'notification_formed' && stage.status === 'skipped'
+    && stage.details?.reason === 'rule_cache_warmup');
+}
+
+/**
  * Turns a finished result into what the history stores: status, skip reason and degradation.
  * @param result Result of a scenario run.
  * @param context Loop switch.
@@ -89,10 +99,7 @@ export function outcomeOf(result: RunResult, context: OutcomeContext): RunOutcom
       ...result.failedStage === undefined ? {} : { failedStage: result.failedStage } };
   }
 
-  const warmup = result.stages.some(stage => stage.name === 'notification_formed' && stage.status === 'skipped'
-    && stage.details?.reason === 'rule_cache_warmup');
-
-  if (warmup) {
+  if (skippedForRuleWarmup(result)) {
     return { ...base,
       status: 'skipped',
       skipReason: 'rule_cache_warmup',

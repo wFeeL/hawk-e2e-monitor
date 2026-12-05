@@ -88,7 +88,8 @@ function arrivals(telegram: Arrival[]): Arrivals {
 
 const STATE: ScenarioState = {
   sendMayHaveReached: false,
-  acceptedAtMs: ACCEPTED_AT,
+  sendStartedAtMs: ACCEPTED_AT,
+  acceptedAtMs: 1350,
   event: { originalEventId: EVENT_ID,
     groupHash: 'g',
     totalCount: 1,
@@ -218,7 +219,7 @@ describe('decideTelegramVerdict', () => {
           message: expect.stringContaining('arrived after 130000 ms, later than TELEGRAM_DELIVERY_TIMEOUT_MS') as string } });
     });
 
-    it('a probe that arrived puts the blame on the Telegram worker of Hawk', () => {
+    it('reports the missing Telegram notification and the successful direct probe', () => {
       const decided = decide(stages(NOT_DELIVERED, stage('telegram_probe')), notification(), telegramState({ found: false,
         probe: { sentAt: 'x',
           arrivedMs: 1234,
@@ -226,7 +227,8 @@ describe('decideTelegramVerdict', () => {
 
       expect(decided.verdict).toMatchObject({ failedStage: 'telegram_delivered',
         error: { errorClass: 'telegram_not_delivered',
-          message: expect.stringMatching(/Telegram worker did not deliver it; a direct @codex_bot message arrived in 1234 ms/u) as string } });
+          culprit: 'hawk',
+          message: expect.stringMatching(/The Telegram notification was not observed within the delivery window.*a direct @codex_bot message arrived in 1234 ms/iu) as string } });
     });
 
     it('a rejected probe is telegram_bot_unavailable and keeps the culprit of the stage', () => {

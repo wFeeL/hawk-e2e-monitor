@@ -10,6 +10,7 @@ import { SCENARIO_NAMES } from '../scenarios/names.js';
 import type { ScenarioName } from '../scenarios/names.js';
 import type { Scheduler } from '../scheduler/scheduler.js';
 import type { History } from '../storage/history.js';
+import type { RunRow } from '../storage/types.js';
 import type { Clock } from '../time/clock.js';
 import { MS_PER_SECOND } from '../time/units.js';
 
@@ -84,12 +85,12 @@ export function manualRunHandler(deps: ManualRunsDeps): RouteHandler {
     return expected !== undefined && presented !== undefined && timingSafeEqual(digestOf(presented), expected);
   };
 
-  const waitFor = async (scenario: ScenarioName, done: Promise<unknown>): Promise<boolean> => {
+  const waitFor = async (scenario: ScenarioName, done: Promise<RunRow>): Promise<RunRow | undefined> => {
     const timer = new AbortController();
-    const timeout = clock.sleep(scenarioSettings(config, scenario).watchdogMs, timer.signal).then(() => false, () => false);
+    const timeout = clock.sleep(scenarioSettings(config, scenario).watchdogMs, timer.signal).then(() => undefined, () => undefined);
 
     try {
-      return await Promise.race([done.then(() => true), timeout]);
+      return await Promise.race([done, timeout]);
     } finally {
       timer.abort();
     }
@@ -148,10 +149,26 @@ export function manualRunHandler(deps: ManualRunsDeps): RouteHandler {
 
     startedAt.set(scenario, now);
 
-    if (url.searchParams.get('wait') === 'true' && await waitFor(scenario, run.done)) {
-      sendJson(res, HttpStatus.ok, history.get(run.runId) ?? await run.done);
+    if (url.searchParams.get('wait') === 'true') {
+      const completed = await waitFor(scenario, run.done);
 
-      return;
+      if (completed !== undefined) {
+        let row = completed;
+
+        try {
+          const stored = history.get(run.runId);
+
+          if (stored !== undefined && stored.status !== 'running') {
+            row = stored;
+          }
+        } catch {
+          // The scheduler already has the outcome if SQLite cannot serve the detailed row.
+        }
+
+        sendJson(res, HttpStatus.ok, row);
+
+        return;
+      }
     }
 
     sendJson(res, HttpStatus.accepted, { runId: run.runId });

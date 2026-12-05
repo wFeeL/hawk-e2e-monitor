@@ -19,6 +19,11 @@ export interface History extends AlertStore, KvStore, RunStore, StatsStore {
    * @returns Number of runs deleted, those that finished before it; delivered or dropped alerts before it go too.
    */
   prune(before: string, options?: PruneOptions): number;
+  /**
+   * Runs synchronous shutdown writes without waiting for a SQLite lock.
+   * @param work Synchronous writes on this connection.
+   */
+  withoutWaitingForLock(work: () => undefined): void;
   /** Closes the database. */
   close(): void;
 }
@@ -64,12 +69,25 @@ export function createHistory(db: DatabaseSync): History {
     db.close();
   };
 
+  const withoutWaitingForLock: History['withoutWaitingForLock'] = (work) => {
+    const timeout = Number(db.prepare('PRAGMA busy_timeout').get()?.timeout ?? 0);
+
+    db.exec('PRAGMA busy_timeout = 0');
+
+    try {
+      work();
+    } finally {
+      db.exec(`PRAGMA busy_timeout = ${String(timeout)}`);
+    }
+  };
+
   return {
     ...createAlertStore(sql),
     ...createKvStore(sql),
     ...createRunStore(sql),
     ...createStatsStore(sql),
     prune,
+    withoutWaitingForLock,
     close,
   };
 }

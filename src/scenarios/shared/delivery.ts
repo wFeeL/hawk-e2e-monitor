@@ -24,6 +24,7 @@ export function collectorAcceptStage(timeoutMs: number, beforeSend?: () => void)
 
       const startedMs = clock.monotonicMs();
 
+      state.sendStartedAtMs = startedMs;
       // A send that never returns leaves the flag up, so the cleanup still looks for the event.
       state.sendMayHaveReached = true;
 
@@ -106,17 +107,18 @@ export function eventVisibleStage(timeoutMs: number): StageSpec<ScenarioContext>
 
       if (poll.outcome === 'not_found') {
         const now = clock.monotonicMs();
-        const waitedMs = Math.round(now - poll.startedAtMs);
+        const searchFacts = {
+          waitedMs: Math.round(now - poll.startedAtMs),
+          successes: poll.successes,
+          errors: poll.errors,
+          lastSuccessAgoMs: Math.round(now - poll.lastSuccessAtMs),
+        };
+        const lastError = poll.lastErrorAfterSuccess;
 
         return { status: 'failed',
-          error: new CheckError('event_not_found', { waitedMs,
-            successes: poll.successes,
-            errors: poll.errors,
-            lastSuccessAgoMs: Math.round(now - poll.lastSuccessAtMs) }),
-          details: { pollOutcome: 'not_found',
-            waitedMs,
-            successes: poll.successes,
-            errors: poll.errors } };
+          error: lastError ?? new CheckError('event_not_found', searchFacts),
+          details: { pollOutcome: lastError === undefined ? 'not_found' : 'api_error',
+            ...searchFacts } };
       }
 
       if (poll.outcome === 'api_error') {
@@ -191,10 +193,8 @@ export function eventRepeatedStage(timeoutMs: number, beforeSend?: () => void): 
 
       beforeSend?.();
 
-      const startedMs = clock.monotonicMs();
+      state.repeatSendStartedAtMs = clock.monotonicMs();
       const outcome = await collector.send(shape.message(context), plan.transport, signal);
-
-      state.repeatAcceptedAtMs = outcome.kind === 'accepted' ? clock.monotonicMs() : startedMs;
 
       if (outcome.kind === 'rejected') {
         return { status: 'failed',

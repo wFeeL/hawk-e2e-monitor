@@ -1,13 +1,15 @@
-import { mkdtemp, rm } from 'node:fs/promises';
+import { copyFile, mkdtemp, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { afterEach, describe, expect, it } from 'vitest';
 import type { RunResult } from '../../src/engine/result.js';
+import { chooseTransport, shouldRepeat } from '../../src/scenarios/shared/plan.js';
 import { runResultFixture, stageFixture } from '../support/run-result.js';
 import { EmptyDatabaseError, openDatabase, SCHEMA_VERSION } from '../../src/storage/database.js';
 import { createHistory } from '../../src/storage/history.js';
 import type { History } from '../../src/storage/history.js';
+import { runSequenceKey } from '../../src/storage/keys.js';
 import type { AlertStateRow } from '../../src/storage/types.js';
 import type { RunOutcome } from '../../src/storage/types.js';
 
@@ -100,6 +102,29 @@ function store(history: History, stored: Stored): void {
 }
 
 describe('openDatabase', () => {
+  it('temporarily bypasses SQLite lock waits for shutdown writes', () => {
+    const db = openDatabase(':memory:');
+    const history = createHistory(db);
+
+    db.exec('PRAGMA busy_timeout = 37');
+
+    history.withoutWaitingForLock(() => {
+      expect(pragma(db, 'busy_timeout')).toBe(0);
+      history.setKv('shutdown', 'saved');
+    });
+    expect(pragma(db, 'busy_timeout')).toBe(37);
+    expect(history.getKv('shutdown')).toBe('saved');
+
+    expect(() => {
+      history.withoutWaitingForLock(() => {
+        expect(pragma(db, 'busy_timeout')).toBe(0);
+        throw new Error('write failed');
+      });
+    }).toThrow('write failed');
+    expect(pragma(db, 'busy_timeout')).toBe(37);
+    history.close();
+  });
+
   it('migrates an empty file to the current version', async () => {
     const path = join(await tempDir(), 'nested', 'monitor.db');
     const db = openDatabase(path);
@@ -159,6 +184,136 @@ describe('openDatabase', () => {
 });
 
 describe('sequence', () => {
+  it('keeps transport alternation after history is pruned and the process restarts', async () => {
+    const path = join(await tempDir(), 'monitor.db');
+    const history = createHistory(openDatabase(path));
+
+    store(history, { runId: 'highest',
+      sequence: 7 });
+    history.recordSkip({ runId: 'overlap',
+      scenario: SCENARIO,
+      sequence: 8,
+      trigger: 'schedule',
+      at: at(-1000),
+      reason: 'overlap' });
+    history.saveFinishedRun({ runId: 'older-recovered',
+      scenario: SCENARIO,
+      sequence: 6,
+      trigger: 'schedule',
+      startedAt: at(-2000) }, { status: 'ok',
+      finishedAt: at(-1500),
+      durationMs: 500,
+      degraded: [] });
+    expect(history.prune(at(0))).toBe(3);
+    history.close();
+
+    const reopened = createHistory(openDatabase(path));
+    const sequence = reopened.nextSequence(SCENARIO);
+
+    reopened.close();
+    expect(sequence).toBe(8);
+    expect(chooseTransport(sequence, 'alternate')).toBe('ws');
+    expect(shouldRepeat(sequence, 'alternate', 4)).toBe(true);
+  });
+
+  it('backfills sequences on a v2 database copy before pruning, preserving retained data', async () => {
+    const directory = await tempDir();
+    const sourcePath = join(directory, 'v2.db');
+    const copyPath = join(directory, 'copy.db');
+    const db = openDatabase(sourcePath);
+
+    try {
+      const write = db.prepare(`INSERT INTO runs (id, run_id, scenario, sequence, trigger, status, started_at, finished_at, skip_reason)
+        VALUES (?, ?, ?, ?, 'schedule', ?, ?, ?, ?)`);
+
+      expect(pragma(db, 'user_version')).toBe(2);
+      write.run(1, 'old-run', SCENARIO, 7, 'ok', at(-2000), at(-1500), null);
+      write.run(2, 'overlap', SCENARIO, 30, 'skipped', at(-1000), at(-1000), 'overlap');
+      write.run(3, 'retained-run', 'check-notification', 4, 'ok', at(100), at(200), null);
+      db.exec(`INSERT INTO stages (run_pk, position, name, status, duration_ms)
+        VALUES (3, 0, 'notification_formed', 'ok', 30), (3, 1, 'cleanup', 'ok', 15)`);
+
+      const enqueue = db.prepare(`INSERT INTO alert_outbox (scenario, run_id, text, created_at, attempts, next_attempt_at, sent_at)
+        VALUES (?, ?, ?, ?, ?, ?, ?)`);
+
+      enqueue.run(SCENARIO, 'old-run', 'pending', at(-1000), 2, at(500), null);
+      enqueue.run('check-notification', 'retained-run', 'sent', at(200), 1, at(200), at(300));
+      db.prepare('INSERT INTO kv (key, value) VALUES (?, ?)').run('rule_match_changed_at', at(-3000));
+    } finally {
+      db.close();
+    }
+
+    await copyFile(sourcePath, copyPath);
+
+    const copyDb = openDatabase(copyPath);
+    const history = createHistory(copyDb);
+
+    try {
+      expect(pragma(copyDb, 'user_version')).toBe(2);
+      expect(copyDb.prepare('SELECT key FROM kv').all()).toEqual([{ key: 'rule_match_changed_at' }]);
+      history.seedSequences([SCENARIO, 'check-notification']);
+      expect(history.prune(at(0))).toBe(2);
+    } finally {
+      history.close();
+    }
+
+    const reopenedDb = openDatabase(copyPath);
+    const reopened = createHistory(reopenedDb);
+
+    try {
+      expect(reopened.nextSequence(SCENARIO)).toBe(8);
+      expect(reopened.nextSequence('check-notification')).toBe(5);
+      expect(reopened.nextSequence('endpoints-probe')).toBe(1);
+      expect(reopened.getKv(runSequenceKey('check-notification'))).toBe('4');
+      expect(reopened.get('retained-run')).toMatchObject({ scenario: 'check-notification',
+        sequence: 4,
+        status: 'ok',
+        finishedAt: at(200),
+        stages: [{ name: 'notification_formed',
+          status: 'ok',
+          durationMs: 30 }, { name: 'cleanup',
+          status: 'ok',
+          durationMs: 15 }] });
+      expect(reopened.pendingAlerts(at(500), 10)).toEqual([{ id: 1,
+        scenario: SCENARIO,
+        runId: 'old-run',
+        text: 'pending',
+        createdAt: at(-1000),
+        attempts: 2,
+        rejections: 0,
+        nextAttemptAt: at(500) }]);
+      expect(reopenedDb.prepare('SELECT run_id AS runId, text, sent_at AS sentAt FROM alert_outbox WHERE id = 2').get()).toEqual({ runId: 'retained-run',
+        text: 'sent',
+        sentAt: at(300) });
+      expect(reopened.getKv('rule_match_changed_at')).toBe(at(-3000));
+    } finally {
+      reopened.close();
+    }
+  });
+
+  it.each(['startRun', 'saveFinishedRun'] as const)('rolls back the new run if the sequence write fails during %s', (method) => {
+    const db = openDatabase(':memory:');
+    const history = createHistory(db);
+    const start = { runId: 'no-counter',
+      scenario: SCENARIO,
+      sequence: 7,
+      trigger: 'schedule',
+      startedAt: at(-1000) } as const;
+
+    db.exec(`CREATE TRIGGER blocked_counter BEFORE INSERT ON kv
+      BEGIN SELECT RAISE(ABORT, 'disk full'); END`);
+
+    expect(() => {
+      history[method](start, { status: 'ok',
+        finishedAt: at(0),
+        durationMs: 1000,
+        degraded: [] });
+    }).toThrow('disk full');
+    expect(history.get(start.runId)).toBeUndefined();
+    expect(history.nextSequence(SCENARIO)).toBe(1);
+    history.close();
+  });
+
   it('starts at 1, ignores skipped overlap rows, counts skipped warmup rows, is per scenario', () => {
     const history = memoryHistory();
 
@@ -189,6 +344,73 @@ describe('sequence', () => {
 });
 
 describe('runs', () => {
+  it('saves a finished run with a missing start and leaves the first outcome intact on retry', () => {
+    const history = memoryHistory();
+    const start = { runId: 'missing-start',
+      scenario: SCENARIO,
+      sequence: 4,
+      trigger: 'manual',
+      startedAt: at(-2000) } as const;
+    const result = runResultFixture({ runId: start.runId,
+      stages: [stageFixture('cleanup', 'ok', 33)] });
+
+    history.saveFinishedRun(start, { status: 'ok',
+      finishedAt: at(-1000),
+      durationMs: 1000,
+      degraded: [],
+      result });
+    history.saveFinishedRun(start, { status: 'aborted',
+      finishedAt: at(0),
+      durationMs: 2000,
+      degraded: [] });
+
+    expect(history.get(start.runId)).toMatchObject({ ...start,
+      status: 'ok',
+      finishedAt: at(-1000),
+      durationMs: 1000,
+      stages: [{ name: 'cleanup',
+        status: 'ok',
+        durationMs: 33 }],
+      result });
+    expect(history.list({ limit: 10 })).toHaveLength(1);
+  });
+
+  it.each([false, true])('rolls back the result and stages on a failed stage insert (existing start: %s)', (recorded) => {
+    const db = openDatabase(':memory:');
+    const history = createHistory(db);
+    const start = { runId: 'stage-insert-fails',
+      scenario: SCENARIO,
+      sequence: 4,
+      trigger: 'manual',
+      startedAt: at(-2000) } as const;
+    const outcome: RunOutcome = { status: 'ok',
+      finishedAt: at(-1000),
+      durationMs: 1000,
+      degraded: [],
+      result: runResultFixture({ runId: start.runId,
+        stages: [stageFixture('collector_availability', 'ok', 11), stageFixture('cleanup', 'ok', 33)] }) };
+
+    if (recorded) {
+      history.startRun(start);
+    }
+
+    db.exec(`CREATE TRIGGER failed_stage BEFORE INSERT ON stages WHEN NEW.position = 1
+      BEGIN SELECT RAISE(ABORT, 'disk full'); END`);
+
+    const before = history.get(start.runId);
+
+    expect(() => {
+      history.saveFinishedRun(start, outcome);
+    }).toThrow('disk full');
+    expect(history.get(start.runId)).toEqual(before);
+    expect(db.prepare('SELECT COUNT(*) AS count FROM stages').get()?.count).toBe(0);
+
+    db.exec('DROP TRIGGER failed_stage');
+    history.saveFinishedRun(start, outcome);
+    expect(history.get(start.runId)?.stages.map(stage => stage.name)).toEqual(['collector_availability', 'cleanup']);
+    history.close();
+  });
+
   it('finishRun stores the run and its stages in order', () => {
     const history = memoryHistory();
     const result = runResultFixture({ runId: 'raaaaaaaaaaaaaaaa',
@@ -642,6 +864,24 @@ describe('alerts', () => {
     expect(history.pendingAlerts(at(50), 10).map(row => row.text)).toEqual(['first', 'second']);
     expect(history.pendingAlerts(at(50), 1)).toHaveLength(1);
     expect(history.pendingAlerts(at(1000), 10).map(row => row.text)).toEqual(['first', 'second', 'later']);
+  });
+
+  it('unsentAlerts includes rows in backoff and breaks timestamp ties by id', () => {
+    const history = memoryHistory();
+
+    history.saveAlert(state, { text: 'first at 10',
+      at: at(10) });
+    history.saveAlert(state, { text: 'second at 10',
+      at: at(10) });
+    history.saveAlert(state, { text: 'oldest',
+      at: at(5) });
+    history.alertAttempt(1, { nextAttemptAt: at(500) });
+
+    expect(history.unsentAlerts(2).map(row => row.text)).toEqual(['oldest', 'first at 10']);
+
+    history.alertAttempt(3, { sentAt: at(20) });
+    history.alertAttempt(2, { droppedAt: at(20) });
+    expect(history.unsentAlerts(10).map(row => row.text)).toEqual(['first at 10']);
   });
 
   it('alertAttempt counts the attempt, hides sent and dropped rows, oldestUnsentAlert sees not yet due rows', () => {

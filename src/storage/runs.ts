@@ -4,6 +4,8 @@ import { CheckError, CULPRIT_OF } from '../errors/taxonomy.js';
 import type { Culprit, ErrorClass } from '../errors/taxonomy.js';
 import type { LateKind } from '../notifications/types.js';
 import type { ScenarioName } from '../scenarios/names.js';
+import { runSequenceKey } from './keys.js';
+import { createKvStore } from './kv.js';
 import { isVerdict } from './outcome.js';
 import type { VerdictOptions } from './outcome.js';
 import { codes, compact, num, required, text } from './rows.js';
@@ -16,9 +18,14 @@ export interface RunStore {
   /**
    * Gives the number of the next run of a scenario.
    * @param scenario Scenario whose runs are counted.
-   * @returns Highest number among the rows except skipped overlaps, plus 1; 1 when there are none.
+   * @returns Highest number issued for a run, plus 1; skips due to overlaps do not count.
    */
   nextSequence(scenario: ScenarioName): number;
+  /**
+   * Keeps the highest numbers present in old history before retention can remove the rows.
+   * @param scenarios Scenarios whose sequences to initialize.
+   */
+  seedSequences(scenarios: readonly ScenarioName[]): void;
   /**
    * Records a run that has started.
    * @param start Identity of the run.
@@ -31,6 +38,12 @@ export interface RunStore {
    * @throws Error when no run with this id is running.
    */
   finishRun(runId: string, outcome: RunOutcome): void;
+  /**
+   * Saves the result, inserting the missing start when needed and leaving a finished row intact.
+   * @param start Identity of the run.
+   * @param outcome How it ended.
+   */
+  saveFinishedRun(start: RunStart, outcome: RunOutcome): void;
   /**
    * Records a tick that started nothing.
    * @param skip What was skipped and why.
@@ -88,6 +101,7 @@ export interface RunStore {
  */
 export function createRunStore(sql: Sql): RunStore {
   const { transaction, all, one, run, iterate } = sql;
+  const kv = createKvStore(sql);
 
   const stagesOf = (pk: number): StageRow[] => all('SELECT name, status, duration_ms, error_class, culprit FROM stages WHERE run_pk = ? ORDER BY position', pk)
     .map(row => compact({ name: required(row, 'name') as StageName,
@@ -121,37 +135,84 @@ export function createRunStore(sql: Sql): RunStore {
     stages: stagesOf(num(row, 'id') ?? 0),
   });
 
-  const nextSequence: RunStore['nextSequence'] = (scenario) => {
+  const sequenceInRows = (scenario: ScenarioName): number => {
     const row = one('SELECT MAX(sequence) AS top FROM runs WHERE scenario = ? AND NOT (status = \'skipped\' AND skip_reason = \'overlap\')', scenario);
 
-    return (num(row ?? {}, 'top') ?? 0) + 1;
+    return num(row ?? {}, 'top') ?? 0;
+  };
+
+  const sequenceInKv = (scenario: ScenarioName): number => {
+    const value = Number(kv.getKv(runSequenceKey(scenario)));
+
+    return Number.isSafeInteger(value) ? value : 0;
+  };
+
+  const rememberSequence = (scenario: ScenarioName, sequence: number): void => {
+    if (sequence > sequenceInKv(scenario)) {
+      kv.setKv(runSequenceKey(scenario), String(sequence));
+    }
+  };
+
+  const nextSequence: RunStore['nextSequence'] = scenario => Math.max(sequenceInKv(scenario), sequenceInRows(scenario)) + 1;
+
+  const seedSequences: RunStore['seedSequences'] = (scenarios) => {
+    transaction(() => {
+      for (const scenario of scenarios) {
+        rememberSequence(scenario, sequenceInRows(scenario));
+      }
+    });
+  };
+
+  const insertStart = (start: RunStart): void => {
+    run('INSERT INTO runs (run_id, scenario, sequence, trigger, status, started_at) VALUES (?, ?, ?, ?, \'running\', ?)',
+      start.runId, start.scenario, start.sequence, start.trigger, start.startedAt);
+    rememberSequence(start.scenario, start.sequence);
   };
 
   const startRun: RunStore['startRun'] = (start) => {
-    run('INSERT INTO runs (run_id, scenario, sequence, trigger, status, started_at) VALUES (?, ?, ?, ?, \'running\', ?)',
-      start.runId, start.scenario, start.sequence, start.trigger, start.startedAt);
+    transaction(() => {
+      insertStart(start);
+    });
+  };
+
+  const writeOutcome = (runId: string, outcome: RunOutcome): void => {
+    const row = one('SELECT id FROM runs WHERE run_id = ? AND status = \'running\'', runId);
+    const pk = num(row ?? {}, 'id');
+
+    if (pk === undefined) {
+      throw new Error(`Run ${runId} is not running or unknown`);
+    }
+
+    const { result } = outcome;
+
+    run('UPDATE runs SET status = ?, finished_at = ?, duration_ms = ?, event_latency_ms = ?, failed_stage = ?, error_class = ?, culprit = ?, message = ?, skip_reason = ?, degraded = ?, result_json = ? WHERE id = ?',
+      outcome.status, outcome.finishedAt, outcome.durationMs, result?.eventLatencyMs ?? null, outcome.failedStage ?? null,
+      outcome.errorClass ?? null, outcome.culprit ?? null, outcome.message ?? null, outcome.skipReason ?? null,
+      JSON.stringify(outcome.degraded), result === undefined ? null : JSON.stringify(result), pk);
+
+    for (const [position, stage] of (result?.stages ?? []).entries()) {
+      run('INSERT INTO stages (run_pk, position, name, status, duration_ms, error_class, culprit) VALUES (?, ?, ?, ?, ?, ?, ?)',
+        pk, position, stage.name, stage.status, stage.durationMs, stage.errorClass ?? null, stage.culprit ?? null);
+    }
   };
 
   const finishRun: RunStore['finishRun'] = (runId, outcome) => {
     transaction(() => {
-      const row = one('SELECT id FROM runs WHERE run_id = ? AND status = \'running\'', runId);
-      const pk = num(row ?? {}, 'id');
+      writeOutcome(runId, outcome);
+    });
+  };
 
-      if (pk === undefined) {
-        throw new Error(`Run ${runId} is not running or unknown`);
+  const saveFinishedRun: RunStore['saveFinishedRun'] = (start, outcome) => {
+    transaction(() => {
+      const row = one('SELECT status FROM runs WHERE run_id = ?', start.runId);
+
+      if (row === undefined) {
+        insertStart(start);
+      } else if (text(row, 'status') !== 'running') {
+        return;
       }
 
-      const { result } = outcome;
-
-      run('UPDATE runs SET status = ?, finished_at = ?, duration_ms = ?, event_latency_ms = ?, failed_stage = ?, error_class = ?, culprit = ?, message = ?, skip_reason = ?, degraded = ?, result_json = ? WHERE id = ?',
-        outcome.status, outcome.finishedAt, outcome.durationMs, result?.eventLatencyMs ?? null, outcome.failedStage ?? null,
-        outcome.errorClass ?? null, outcome.culprit ?? null, outcome.message ?? null, outcome.skipReason ?? null,
-        JSON.stringify(outcome.degraded), result === undefined ? null : JSON.stringify(result), pk);
-
-      for (const [position, stage] of (result?.stages ?? []).entries()) {
-        run('INSERT INTO stages (run_pk, position, name, status, duration_ms, error_class, culprit) VALUES (?, ?, ?, ?, ?, ?, ?)',
-          pk, position, stage.name, stage.status, stage.durationMs, stage.errorClass ?? null, stage.culprit ?? null);
-      }
+      writeOutcome(start.runId, outcome);
     });
   };
 
@@ -196,10 +257,12 @@ export function createRunStore(sql: Sql): RunStore {
     const except = options.exceptScenarios ?? [];
     const filters = [
       ...options.scenario === undefined ? [] : ['scenario = ?'],
+      ...options.trigger === undefined ? [] : ['trigger = ?'],
       ...except.length === 0 ? [] : [`scenario NOT IN (${except.map(() => '?').join(', ')})`],
     ];
     const where = filters.length === 0 ? '' : ` WHERE ${filters.join(' AND ')}`;
-    const params: SQLInputValue[] = [...options.scenario === undefined ? [] : [options.scenario], ...except, options.limit];
+    const params: SQLInputValue[] = [...options.scenario === undefined ? [] : [options.scenario],
+      ...options.trigger === undefined ? [] : [options.trigger], ...except, options.limit];
 
     return all(`SELECT * FROM runs${where} ORDER BY started_at DESC, id DESC LIMIT ?`, ...params).map(toRow);
   };
@@ -255,8 +318,10 @@ export function createRunStore(sql: Sql): RunStore {
 
   return {
     nextSequence,
+    seedSequences,
     startRun,
     finishRun,
+    saveFinishedRun,
     recordSkip,
     abortRunning,
     get,

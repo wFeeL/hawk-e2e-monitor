@@ -7,8 +7,10 @@ import type { Redactor } from '../errors/redact.js';
 import { CheckError } from '../errors/taxonomy.js';
 import type { Logger } from '../log/logger.js';
 import { createRunId } from '../scenarios/shared/plan.js';
+import { SCENARIO_NAMES, SCENARIO_TRAITS } from '../scenarios/names.js';
 import type { ScenarioName } from '../scenarios/names.js';
 import type { History } from '../storage/history.js';
+import { heartbeatFirstDueKey, heartbeatFirstSeenKey } from '../storage/keys.js';
 import type { RunStart } from '../storage/types.js';
 import { abortedOutcome, isMonitorAbort, isVerdict, outcomeOf, rowOf } from '../storage/outcome.js';
 import type { VerdictFields } from '../storage/outcome.js';
@@ -139,8 +141,8 @@ export interface Scheduler {
   /** Starts the timers; each scenario ticks first after its stagger, or when the old schedule says so after a restart. */
   start(): void;
   /**
-   * Aborts running runs and records `monitor_stopped`; does not wait for the runs themselves.
-   * @returns Resolves when the rows are written.
+   * Aborts running runs, records `monitor_stopped` and gives their cleanup the shutdown budget.
+   * @returns Resolves once the runners settle or the shutdown budget expires.
    */
   stop(): Promise<void>;
   /**
@@ -179,6 +181,12 @@ export interface Scheduler {
    */
   lastVerdictAt(scenario: ScenarioName): number | undefined;
   /**
+   * Tells when the first tick of a scenario was due, until it has a stored verdict.
+   * @param scenario Scenario to ask about.
+   * @returns Wall-clock milliseconds of the original planned tick, which can predate a restart.
+   */
+  firstDueAt(scenario: ScenarioName): number | undefined;
+  /**
    * Counts failed writes to the history.
    * @returns Number since the start.
    */
@@ -211,8 +219,8 @@ interface Handle {
 
 /** A final write that the history refused. */
 interface PendingFinish {
-  /** Run whose row stays `running`. */
-  runId: string;
+  /** Identity of the run, including when its start was never stored. */
+  start: RunStart;
   /** What the row should say. */
   outcome: RunOutcome;
 }
@@ -231,18 +239,26 @@ interface ScenarioState {
   lastTickAt?: string;
   /** Monotonic time the first tick is due; the silence before it counts from here. */
   firstDueMono?: number;
+  /** Wall-clock milliseconds of the original planned tick, until the first verdict is stored. */
+  firstDueWallMs?: number;
   /** Run that keeps the scenario busy. */
   running?: Handle;
   /** Hung runs in a row. */
   hungStreak: number;
-  /** Runs in a row that ended skipped for the rule cache warmup. */
+  /** Scheduled runs in a row that ended skipped for the rule cache warmup. */
   warmupStreak: number;
   /** Last number given, for a failing history. */
   lastSequence: number;
-  /** Number of the last run whose start the history could not store; the next number must follow it. */
-  unwritten?: number;
   /** Final writes the history refused; each is retried on the next tick. */
   unfinished: PendingFinish[];
+}
+
+/** Time and history policy for the first scheduled tick of this process. */
+interface FirstSchedule {
+  /** Wall-clock milliseconds of the nominal tick. */
+  at: number;
+  /** Allows this process to resume the first wait at an earlier persisted date. */
+  resume: boolean;
 }
 
 /**
@@ -279,10 +295,13 @@ export function createScheduler(deps: SchedulerDeps): Scheduler {
   const intervalOf = deps.intervalOf ?? ((scenario: ScenarioName): number => settingsOf(scenario).intervalMs);
   const listeners = deps.onRunFinished === undefined ? [] : [deps.onRunFinished].flat();
   const states = new Map<ScenarioName, ScenarioState>();
+  // The watchdog may allow a new run before the previous runner finishes cleaning up.
+  const liveCompletions = new Set<Promise<void>>();
   const stopper = new AbortController();
   const verdicts = new Map<ScenarioName, number>();
   let started = false;
   let stopped = false;
+  let stopping: Promise<void> | undefined;
   let startedMono: number | undefined;
   let storageFailed = false;
   let writeFailures = 0;
@@ -335,22 +354,34 @@ export function createScheduler(deps: SchedulerDeps): Scheduler {
   };
 
   const sequenceFor = (state: ScenarioState): number => {
-    let sequence: number;
-
     try {
       // A run that never reached the history leaves the stored maximum behind, so the counter in memory must lead.
-      sequence = Math.max(history.nextSequence(state.name), state.unwritten === undefined ? 0 : state.unwritten + 1);
+      return Math.max(history.nextSequence(state.name), state.lastSequence + 1);
     } catch (error) {
       writeFailed('nextSequence', error);
-      sequence = state.lastSequence + 1;
+
+      return state.lastSequence + 1;
     }
-
-    state.lastSequence = Math.max(state.lastSequence, sequence);
-
-    return sequence;
   };
 
-  const finish = (state: ScenarioState, handle: Handle, outcome: RunOutcome): void => {
+  const forgetFirstDue = (scenario: ScenarioName): boolean => {
+    try {
+      for (const key of [heartbeatFirstDueKey(scenario), heartbeatFirstSeenKey(scenario)]) {
+        if (history.getKv(key) !== undefined) {
+          history.deleteKv(key);
+        }
+      }
+
+      return true;
+    } catch (error) {
+      logger.warn('could not delete the first planned run of a scenario', { scenario,
+        error });
+
+      return false;
+    }
+  };
+
+  const finish = (state: ScenarioState, handle: Handle, outcome: RunOutcome, persist = true): void => {
     if (handle.finished) {
       return;
     }
@@ -358,40 +389,37 @@ export function createScheduler(deps: SchedulerDeps): Scheduler {
     handle.finished = true;
 
     let row: RunRow | undefined;
+    let written = false;
 
-    // The start row failed to write, so finishRun would update nothing; write the whole row now.
-    if (!handle.startWritten) {
+    if (persist) {
       try {
-        history.startRun(handle.start);
-        handle.startWritten = true;
-      } catch (error) {
-        writeFailed('startRun', error);
-      }
-    }
+        if (handle.startWritten) {
+          history.finishRun(handle.start.runId, outcome);
+        } else {
+          history.saveFinishedRun(handle.start, outcome);
+        }
 
-    if (handle.startWritten) {
-      let written = false;
-
-      try {
-        history.finishRun(handle.start.runId, outcome);
         written = true;
         storageFailed = false;
         row = history.get(handle.start.runId);
       } catch (error) {
-        writeFailed('finishRun', error);
-
-        // A row left `running` would never get its result; the next tick tries again.
-        if (!written) {
-          state.unfinished.push({ runId: handle.start.runId,
-            outcome });
-        }
+        writeFailed(written ? 'get' : 'finishRun', error);
       }
+    }
+
+    if (!written) {
+      state.unfinished.push({ start: handle.start,
+        outcome });
     }
 
     const finalRow = row ?? rowOf(handle.start, outcome);
 
     if (isVerdict(finalRow)) {
       verdicts.set(finalRow.scenario, verdictTime(finalRow));
+
+      if (written && state.firstDueWallMs !== undefined && forgetFirstDue(state.name)) {
+        state.firstDueWallMs = undefined;
+      }
     }
 
     handle.resolveDone(finalRow);
@@ -448,7 +476,10 @@ export function createScheduler(deps: SchedulerDeps): Scheduler {
 
       logger.error('scenario threw', { runId: handle.start.runId,
         error: redact(error instanceof Error ? error.stack ?? text : text) });
-      state.warmupStreak = 0;
+      if (handle.trigger === 'schedule') {
+        state.warmupStreak = 0;
+      }
+
       finish(state, handle, abortedOutcome('monitor_internal', { detail: text }, wallIso(), durationMs));
 
       return;
@@ -456,8 +487,8 @@ export function createScheduler(deps: SchedulerDeps): Scheduler {
 
     let outcome = outcomeOf(result, { loopEnabled: config.notifications.loop });
 
-    if (outcome.status === 'skipped' && outcome.skipReason === 'rule_cache_warmup') {
-      state.warmupStreak += 1;
+    if (handle.trigger === 'schedule' && !keepsStreak(outcome)) {
+      state.warmupStreak = outcome.skipReason === 'rule_cache_warmup' ? state.warmupStreak + 1 : 0;
 
       if (state.warmupStreak >= WARMUP_SKIP_LIMIT) {
         // Skips that repeat would stay silent: the heartbeat counts them and alerting ignores them.
@@ -485,8 +516,6 @@ export function createScheduler(deps: SchedulerDeps): Scheduler {
                       ...fields }
                   : stage) } } };
       }
-    } else if (!keepsStreak(outcome)) {
-      state.warmupStreak = 0;
     }
 
     finish(state, handle, outcome);
@@ -507,7 +536,10 @@ export function createScheduler(deps: SchedulerDeps): Scheduler {
       scenario: state.name });
     finish(state, handle, abortedOutcome('run_hung', { waitedMs: settingsOf(state.name).watchdogMs }, wallIso(), clock.monotonicMs() - handle.startedMono));
     state.hungStreak += 1;
-    state.warmupStreak = 0;
+
+    if (handle.trigger === 'schedule') {
+      state.warmupStreak = 0;
+    }
 
     if (state.hungStreak >= HUNGS_BEFORE_EXIT) {
       logger.error('three hung runs in a row; exiting', { scenario: state.name });
@@ -529,6 +561,9 @@ export function createScheduler(deps: SchedulerDeps): Scheduler {
 
     const runId = newRunId();
     const sequence = sequenceFor(state);
+
+    state.lastSequence = sequence;
+
     const start = { runId,
       scenario: state.name,
       sequence,
@@ -538,6 +573,7 @@ export function createScheduler(deps: SchedulerDeps): Scheduler {
     const done = new Promise<RunRow>((resolve) => {
       resolveDone = resolve;
     });
+    const completion = Promise.withResolvers<void>();
     const handle: Handle = { start,
       startedMono: clock.monotonicMs(),
       controller: new AbortController(),
@@ -553,13 +589,12 @@ export function createScheduler(deps: SchedulerDeps): Scheduler {
       history.startRun(start);
       handle.startWritten = true;
       storageFailed = false;
-      state.unwritten = undefined;
     } catch (error) {
       writeFailed('startRun', error);
-      state.unwritten = sequence;
     }
 
     state.running = handle;
+    liveCompletions.add(completion.promise);
     after(settingsOf(state.name).watchdogMs, handle.timers.signal, () => {
       onWatchdog(state, handle);
     });
@@ -578,6 +613,9 @@ export function createScheduler(deps: SchedulerDeps): Scheduler {
       onSettled(state, handle, result, undefined);
     }, (error: unknown) => {
       onSettled(state, handle, undefined, error ?? new Error('rejected without a reason'));
+    }).finally(() => {
+      liveCompletions.delete(completion.promise);
+      completion.resolve();
     });
 
     return { started: true,
@@ -618,28 +656,36 @@ export function createScheduler(deps: SchedulerDeps): Scheduler {
       stages: [] }, undefined);
   };
 
-  const retryUnfinished = (state: ScenarioState): void => {
-    for (const pending of state.unfinished.splice(0)) {
-      try {
-        // Something else may have ended the row meanwhile; writing again would fail for good.
-        const stored = history.get(pending.runId);
+  const retryUnfinished = (state: ScenarioState, deadline?: number): void => {
+    const unfinished = state.unfinished.splice(0);
 
-        if (stored !== undefined && stored.status !== 'running') {
-          logger.info('history write no longer needed', { runId: pending.runId });
+    for (const [index, pending] of unfinished.entries()) {
+      if (deadline !== undefined && clock.monotonicMs() >= deadline) {
+        state.unfinished = state.unfinished.concat(unfinished.slice(index));
 
-          continue;
-        }
-      } catch {
-        // Unreadable: try the write itself.
+        return;
       }
 
       try {
-        history.finishRun(pending.runId, pending.outcome);
+        history.saveFinishedRun(pending.start, pending.outcome);
         storageFailed = false;
-        logger.info('history write recovered', { runId: pending.runId });
+        logger.info('history write recovered', { runId: pending.start.runId });
       } catch (error) {
-        writeFailed('finishRun', error);
+        writeFailed('saveFinishedRun', error);
         state.unfinished.push(pending);
+
+        continue;
+      }
+
+      if (state.firstDueWallMs !== undefined && isVerdict(pending.outcome)) {
+        try {
+          if (history.lastVerdict(state.name) !== undefined && forgetFirstDue(state.name)) {
+            state.firstDueWallMs = undefined;
+          }
+        } catch (error) {
+          logger.warn('could not read the recorded verdict', { scenario: state.name,
+            error });
+        }
       }
     }
   };
@@ -671,35 +717,88 @@ export function createScheduler(deps: SchedulerDeps): Scheduler {
   /**
    * Finds when the first tick of a scenario is due.
    * @param state Scenario.
-   * @returns Delay in milliseconds: the rest of the old schedule when the last scheduled run is younger than the interval, otherwise the stagger; a manual run, an overlap skip and a run the monitor itself interrupted do not count, so an interrupted run is repeated after the stagger.
+   * @returns The nominal first tick and whether history permits resuming a previously planned first wait.
    */
-  const firstDelay = (state: ScenarioState): number => {
-    const stagger = state.index * monitoring.staggerMs;
+  const firstScheduledAt = (state: ScenarioState): FirstSchedule => {
+    const now = clock.wallTime().getTime();
+    const planned = now + state.index * monitoring.staggerMs;
 
     try {
       const scheduled = history.list({ scenario: state.name,
-        limit: LAST_RUNS_LOOKED_AT }).filter(row => row.trigger === 'schedule' && !(row.status === 'skipped' && row.skipReason === 'overlap'));
+        trigger: 'schedule',
+        limit: LAST_RUNS_LOOKED_AT }).filter(row => !(row.status === 'skipped' && row.skipReason === 'overlap'));
       const [newest, older] = scheduled;
       // A run that keeps killing the process must not restart after every stagger: the second interruption in a row keeps the old schedule.
       const crashLoop = newest !== undefined && older !== undefined && isMonitorAbort(newest) && isMonitorAbort(older);
       const last = crashLoop ? newest : scheduled.find(row => !isMonitorAbort(row));
 
       if (last !== undefined) {
-        const due = Date.parse(last.startedAt) + intervalOf(state.name) - clock.wallTime().getTime();
+        const due = Date.parse(last.startedAt) + intervalOf(state.name);
 
-        if (due > 0 && due <= intervalOf(state.name)) {
-          return due;
+        if (due > now && due - now <= intervalOf(state.name)) {
+          return { at: due,
+            resume: false };
         }
       }
+
+      return { at: planned,
+        resume: scheduled.length === 0 };
     } catch (error) {
       writeFailed('list', error);
     }
 
-    return stagger;
+    return { at: planned,
+      resume: false };
+  };
+
+  const rememberFirstDue = (state: ScenarioState, planned: number, resume: boolean): number => {
+    let due = planned;
+    const key = heartbeatFirstDueKey(state.name);
+    const legacyKey = heartbeatFirstSeenKey(state.name);
+
+    try {
+      const saved = Date.parse(history.getKv(key) ?? '');
+
+      if (!Number.isNaN(saved)) {
+        // A shorter configured wait still brings the first tick and its heartbeat deadline forward together.
+        due = resume ? Math.min(saved, planned) : saved;
+      }
+
+      const legacy = history.getKv(legacyKey);
+
+      if (Number.isNaN(saved)) {
+        const firstSeen = Date.parse(legacy ?? '');
+
+        if (!Number.isNaN(firstSeen)) {
+          due = Math.min(due, firstSeen + state.index * monitoring.staggerMs);
+        }
+      }
+
+      if (due !== saved) {
+        history.setKv(key, new Date(due).toISOString());
+      }
+
+      if (legacy !== undefined) {
+        history.deleteKv(legacyKey);
+      }
+    } catch (error) {
+      logger.warn('could not read or store the first planned run of a scenario', { scenario: state.name,
+        error });
+    }
+
+    return due;
   };
 
   const firstTick = async (state: ScenarioState): Promise<void> => {
-    const delay = firstDelay(state);
+    const { at, resume } = firstScheduledAt(state);
+    const trackFirstDue = SCENARIO_TRAITS[state.name].inHeartbeat && !verdicts.has(state.name);
+
+    if (trackFirstDue) {
+      state.firstDueWallMs = rememberFirstDue(state, at, resume);
+    }
+
+    const planned = resume ? state.firstDueWallMs ?? at : at;
+    const delay = Math.max(0, planned - clock.wallTime().getTime());
 
     state.firstDueMono = clock.monotonicMs() + delay;
 
@@ -778,13 +877,25 @@ export function createScheduler(deps: SchedulerDeps): Scheduler {
     startedMono = clock.monotonicMs();
     selfCheck();
 
+    for (const scenario of SCENARIO_NAMES) {
+      if (!monitoring.scenarios.includes(scenario) || !SCENARIO_TRAITS[scenario].inHeartbeat) {
+        forgetFirstDue(scenario);
+      }
+    }
+
     for (const state of states.values()) {
+      state.lastSequence = sequenceFor(state) - 1;
+
       try {
         const last = history.lastVerdict(state.name);
 
         // A run of this process that ended before this reading is newer than anything the history holds.
-        if (last !== undefined && !verdicts.has(state.name)) {
-          verdicts.set(state.name, verdictTime(last));
+        if (last !== undefined) {
+          if (!verdicts.has(state.name)) {
+            verdicts.set(state.name, verdictTime(last));
+          }
+
+          forgetFirstDue(state.name);
         }
       } catch (error) {
         writeFailed('lastVerdict', error);
@@ -792,6 +903,7 @@ export function createScheduler(deps: SchedulerDeps): Scheduler {
 
       try {
         const recent = history.list({ scenario: state.name,
+          trigger: 'schedule',
           limit: WARMUP_SEED_ROWS }).filter(row => !keepsStreak(row));
         const resetAt = recent.findIndex(row => !isWarmupRun(row));
 
@@ -809,31 +921,88 @@ export function createScheduler(deps: SchedulerDeps): Scheduler {
     }
   };
 
-  const stop: Scheduler['stop'] = async () => {
-    if (stopped) {
-      return;
-    }
-
-    stopped = true;
+  const stopRuns = async (deadline: number): Promise<void> => {
     stopper.abort();
+    const cancelled = new Map<ScenarioState, Handle>();
 
     for (const state of states.values()) {
       state.timer?.abort();
 
       const handle = state.running;
 
-      if (handle !== undefined && !handle.finished) {
-        handle.abandoned = true;
-        handle.timers.abort();
-        handle.controller.abort();
-        finish(state, handle, abortedOutcome('monitor_stopped', {}, wallIso(), clock.monotonicMs() - handle.startedMono));
+      if (handle === undefined) {
+        continue;
       }
 
-      handle?.timers.abort();
-      state.running = undefined;
+      handle.timers.abort();
+
+      if (!handle.finished) {
+        handle.abandoned = true;
+        handle.controller.abort();
+        cancelled.set(state, handle);
+      }
     }
 
-    await Promise.resolve();
+    const recordCancelled = (persist: boolean): void => {
+      for (const [state, handle] of cancelled) {
+        const now = clock.monotonicMs();
+
+        finish(state, handle, abortedOutcome('monitor_stopped', {}, wallIso(), now - handle.startedMono), persist && now < deadline);
+      }
+    };
+
+    if (cancelled.size > 0) {
+      try {
+        history.withoutWaitingForLock(() => {
+          recordCancelled(true);
+        });
+      } catch (error) {
+        writeFailed('shutdown cancellation', error);
+        recordCancelled(false);
+      }
+    }
+
+    const budget = new AbortController();
+
+    try {
+      const remaining = deadline - clock.monotonicMs();
+
+      if (liveCompletions.size > 0 && remaining > 0) {
+        await Promise.race([
+          Promise.all(liveCompletions),
+          clock.sleep(remaining, budget.signal),
+        ]);
+      }
+    } finally {
+      budget.abort();
+      for (const state of states.values()) {
+        state.running = undefined;
+      }
+
+      if (clock.monotonicMs() < deadline && [...states.values()].some(state => state.unfinished.length > 0)) {
+        try {
+          history.withoutWaitingForLock(() => {
+            for (const state of states.values()) {
+              retryUnfinished(state, deadline);
+            }
+          });
+        } catch (error) {
+          writeFailed('shutdown retry', error);
+        }
+      }
+    }
+  };
+
+  const stop: Scheduler['stop'] = () => {
+    stopped = true;
+
+    if (stopping === undefined) {
+      const deadline = clock.monotonicMs() + config.shutdownTimeoutMs;
+
+      stopping = Promise.resolve().then(async () => stopRuns(deadline));
+    }
+
+    return stopping;
   };
 
   const runNow: Scheduler['runNow'] = (scenario, trigger) => {
@@ -875,6 +1044,7 @@ export function createScheduler(deps: SchedulerDeps): Scheduler {
   };
 
   const lastVerdictAt: Scheduler['lastVerdictAt'] = scenario => verdicts.get(scenario);
+  const firstDueAt: Scheduler['firstDueAt'] = scenario => states.get(scenario)?.firstDueWallMs;
 
   const activeRunIds: Scheduler['activeRunIds'] = () => {
     return new Set([...states.values()].flatMap(state => state.running === undefined ? [] : [state.running.start.runId]));
@@ -889,6 +1059,7 @@ export function createScheduler(deps: SchedulerDeps): Scheduler {
     health,
     activeRunIds,
     lastVerdictAt,
+    firstDueAt,
     failures: () => writeFailures,
   };
 }
