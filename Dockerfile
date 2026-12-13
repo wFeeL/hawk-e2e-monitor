@@ -13,10 +13,11 @@ FROM ${NODE_IMAGE} AS runtime
 ENV INTERNAL_HOST=0.0.0.0 \
     RECEIVER_HOST=0.0.0.0
 WORKDIR /app
-COPY package.json package-lock.json ./
+# USER node must be able to read package.json even with a private build context.
+COPY --chmod=0644 package.json package-lock.json ./
 RUN npm ci --omit=dev --ignore-scripts && npm cache clean --force
 COPY --from=build /app/dist ./dist
-COPY LICENSE ./
+COPY --chmod=0644 LICENSE ./
 RUN mkdir -p /app/data && chown node:node /app/data
 VOLUME /app/data
 USER node
