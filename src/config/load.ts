@@ -118,7 +118,9 @@ export interface MonitoringConfig {
   databasePath: string;
   /** Days to keep finished runs. */
   retentionDays: number;
-  /** codex.bot notify URL; absent means alerts only go to the log. */
+  /** Publish incident state to the metrics scraper or use the notify outbox. */
+  alertDelivery: 'metrics' | 'notify';
+  /** In notify mode an absent URL sends alerts to the log only. */
   alertNotifyUrl?: string;
   /** Failed runs in a row that raise an alert. */
   alertAfterFailures: number;
@@ -510,6 +512,7 @@ export function loadConfig(env: Readonly<Record<string, string | undefined>>, op
         tunnelReadyTimeoutMs: values.TUNNEL_READY_TIMEOUT_MS,
         databasePath: values.DATABASE_PATH,
         retentionDays: values.HISTORY_RETENTION_DAYS,
+        alertDelivery: values.ALERT_DELIVERY,
         ...values.ALERT_NOTIFY_URL === undefined ? {} : { alertNotifyUrl: values.ALERT_NOTIFY_URL },
         alertAfterFailures: values.ALERT_AFTER_FAILURES,
         alertRetryMs: values.ALERT_RETRY_MS,

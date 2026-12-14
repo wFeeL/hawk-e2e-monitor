@@ -223,7 +223,7 @@ async function launch(options: LaunchOptions = {}, hawk?: FakeHawk): Promise<Har
       intervalMs: options.intervalMs ?? 700,
       staggerMs: options.staggerMs ?? 0,
       databasePath: database.path,
-      alertNotifyUrl: bot.url,
+      ...deps.config.monitoring.alertDelivery === 'metrics' ? {} : { alertNotifyUrl: bot.url },
       alertRetryMs: 1000,
       ...options.heartbeat === undefined ? {} : { heartbeat: options.heartbeat },
       ...options.watchdogGraceMs === undefined ? {} : { watchdogGraceMs: options.watchdogGraceMs },
@@ -560,6 +560,35 @@ function parseMetrics(text: string): ParsedMetrics {
 }
 
 describe('serve: metrics', () => {
+  it('exports only enabled incidents over HTTP and keeps the direct sender idle', async () => {
+    const hawk = await hawkFor();
+
+    hawk.collector.knobs.health = { status: 500,
+      redis: false,
+      mongo: true };
+    const harness = await launch({ env: { ALERT_DELIVERY: 'metrics' } }, hawk);
+
+    await vi.waitFor(() => {
+      expect(finishedRows(harness).some(row => row.status === 'failed')).toBe(true);
+    }, WAIT);
+    const text = await (await get(harness, '/metrics')).text();
+
+    expect(text.split('\n').filter(line => line.startsWith('hawk_e2e_incident_level{'))).toEqual([
+      `hawk_e2e_incident_level{scenario="${SEND}"} 2`,
+    ]);
+    expect(text).toContain('hawk_e2e_alert_storage_failing 0');
+    delete hawk.collector.knobs.health;
+    await vi.waitFor(() => {
+      expect(finishedRows(harness).some(row => row.status === 'ok')).toBe(true);
+    }, WAIT);
+    const recovered = await (await get(harness, '/metrics')).text();
+
+    expect(recovered).toContain(`hawk_e2e_incident_level{scenario="${SEND}"} 0`);
+    expect(inspect(harness, history => history.unsentAlerts(1))).toEqual([]);
+    expect(harness.logger.lines.some(line => line.msg === 'alert')).toBe(false);
+    expect(harness.bot.requests).toHaveLength(0);
+  });
+
   it('prints the Prometheus text with a TYPE line for every hawk_e2e metric and counts the runs', async () => {
     const harness = await launch();
 
@@ -569,6 +598,9 @@ describe('serve: metrics', () => {
 
     const response = await get(harness, '/metrics');
     const { samples, typed } = parseMetrics(await response.text());
+
+    expect(typed.has('hawk_e2e_incident_level')).toBe(false);
+    expect(typed.has('hawk_e2e_alert_storage_failing')).toBe(false);
     const labelled = (name: string, fragment: string): Sample | undefined => samples.find(sample => sample.name === name && sample.labels.includes(fragment));
 
     expect(response.status).toBe(200);
@@ -680,27 +712,59 @@ describe('serve: heartbeat', () => {
     expect(JSON.stringify(harness.logger.lines)).not.toContain(fake.key);
   });
 
+  /**
+   * Seeds a notify message that is too old for a healthy direct delivery.
+   * @param history Store used by the next process.
+   * @param scenario Scenario that raised the alert.
+   */
+  function seedOldAlert(history: History, scenario: ScenarioName): void {
+    const at = new Date(Date.now() - 31 * 60_000).toISOString();
+
+    history.saveAlert({ scenario,
+      state: 'failing',
+      failureStreak: 1,
+      episodeFailures: 1,
+      degraded: [],
+      open: [],
+      announced: true,
+      reported: [],
+      updatedAt: at }, { text: 'old alert',
+      at });
+  }
+
+  it('keeps the paused notify queue visible without blocking readiness or heartbeat in metrics mode', async () => {
+    const fake = await healthchecks();
+    const harness = await launch({ env: { ALERT_DELIVERY: 'metrics' },
+      heartbeat: { url: fake.url,
+        intervalMs: PING_MS },
+      seed: history => seedOldAlert(history, 'telegram-delivery') });
+    const stats = await (await get(harness, '/stats')).json() as StatsBody;
+    const { samples } = parseMetrics(await (await get(harness, '/metrics')).text());
+
+    expect(stats.alertBacklogAgeMs).toBeGreaterThan(30 * 60_000);
+    expect(samples.filter(sample => sample.name === 'hawk_e2e_incident_level').map(sample => sample.labels)).toEqual([`{scenario="${SEND}"}`]);
+    expect.soft(samples.find(sample => sample.name === 'hawk_e2e_alert_backlog_seconds')?.value).toBeGreaterThan(1800);
+    expect.soft((await get(harness, '/readyz')).status).toBe(200);
+    await vi.waitFor(() => {
+      expect(fake.pings).toBeGreaterThan(0);
+    }, WAIT);
+    expect(inspect(harness, history => history.unsentAlerts(1))).toMatchObject([{ attempts: 0,
+      text: 'old alert' }]);
+    await harness.handle.scheduler.stop();
+    await vi.waitFor(() => {
+      expect(harness.logger.lines.some(line => line.msg === 'heartbeat is not sent: scheduler unhealthy')).toBe(true);
+    }, WAIT);
+  });
+
   it('stays silent while alerts are not delivered for over 30 minutes', async () => {
     const fake = await healthchecks();
     const harness = await launch({ intervalMs: 500,
       answer: { status: 500 },
       heartbeat: { url: fake.url,
         intervalMs: PING_MS },
-      seed: (history) => {
-        const at = new Date(Date.now() - 31 * 60_000).toISOString();
+      seed: history => seedOldAlert(history, SEND) });
 
-        history.saveAlert({ scenario: SEND,
-          state: 'failing',
-          failureStreak: 1,
-          episodeFailures: 1,
-          degraded: [],
-          open: [],
-          announced: true,
-          reported: [],
-          updatedAt: at }, { text: 'old alert',
-          at });
-      } });
-
+    expect((await get(harness, '/readyz')).status).toBe(503);
     await vi.waitFor(() => {
       expect(harness.logger.lines.some(line => line.level === 'warn' && String(line.msg).includes('alerts are not delivered'))).toBe(true);
     }, WAIT);

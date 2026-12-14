@@ -1,9 +1,11 @@
-import { DatabaseSync } from 'node:sqlite';
+import { DatabaseSync, constants } from 'node:sqlite';
+import { Registry } from 'prom-client';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import type { Config } from '../../src/config/load.js';
 import type { RunResult } from '../../src/engine/result.js';
 import { createRedactor } from '../../src/errors/redact.js';
 import type { Redactor } from '../../src/errors/redact.js';
+import { registerIncidentMetrics } from '../../src/metrics/metrics.js';
 import { openDatabase } from '../../src/storage/database.js';
 import { createHistory } from '../../src/storage/history.js';
 import type { History } from '../../src/storage/history.js';
@@ -33,6 +35,8 @@ const SCENARIO = 'send-and-receive-event';
 interface Setup {
   /** Alerter under test. */
   alerter: Alerter;
+  /** SQLite connection for testing access failures. */
+  db: DatabaseSync;
   /** History behind it, not wrapped. */
   history: History;
   /** Fake bot. */
@@ -53,6 +57,8 @@ interface SetupOptions {
   send?: typeof sendNotify;
   /** Send alerts to the log only. */
   noUrl?: boolean;
+  /** Expose incidents for the central alert manager. */
+  metrics?: boolean;
   /** Masks secrets. */
   redact?: Redactor;
   /** Wraps the history the alerter gets. */
@@ -82,7 +88,8 @@ afterEach(async () => {
  */
 async function setup(options: SetupOptions = {}): Promise<Setup> {
   const bot = await startFakeNotify(options.answer);
-  const history = createHistory(openDatabase(options.database ?? ':memory:'));
+  const db = openDatabase(options.database ?? ':memory:');
+  const history = createHistory(db);
   const clock = createFakeClock({ wall: START });
   const logger = memoryLogger();
   const base = testConfig();
@@ -90,7 +97,8 @@ async function setup(options: SetupOptions = {}): Promise<Setup> {
     httpTimeoutMs: options.httpTimeoutMs ?? 3000,
     monitoring: { ...base.monitoring,
       ...options.scenarios === undefined ? {} : { scenarios: [...options.scenarios] },
-      ...options.noUrl === true ? {} : { alertNotifyUrl: bot.url },
+      alertDelivery: options.metrics === true ? 'metrics' : 'notify',
+      ...options.noUrl === true || options.metrics === true ? {} : { alertNotifyUrl: bot.url },
       alertRetryMs: RETRY_MS,
       alertAfterFailures: options.threshold ?? 1,
       probe: { ...base.monitoring.probe,
@@ -109,6 +117,7 @@ async function setup(options: SetupOptions = {}): Promise<Setup> {
   });
 
   return { alerter,
+    db,
     history,
     bot,
     clock,
@@ -165,6 +174,156 @@ function messages(bot: FakeNotify): string[] {
 
 const NO_RESULT: RunResult | undefined = undefined;
 const SIGNAL = new AbortController().signal;
+
+describe('alerter: metrics delivery', () => {
+  it('keeps an HTTP incident open across a restart and an unrelated WebSocket success', async () => {
+    const database = await tempDatabase();
+
+    cleanups.push(async () => database.remove());
+    const options = { metrics: true,
+      database: database.path };
+    const first = await setup(options);
+    const http = runResultFixture({ transport: 'http' });
+
+    first.alerter.onRunFinished(failedRow(first.clock), http);
+    expect(first.history.oldestUnsentAlert()).toBeUndefined();
+    await first.alerter.stop();
+    const { alerter, history, clock, bot } = await setup(options);
+
+    expect(alerter.incident(SCENARIO)).toBe('failing');
+    alerter.onRunFinished(okRow(clock), runResultFixture({ transport: 'ws' }));
+    expect(alerter.incident(SCENARIO)).toBe('failing');
+    alerter.onRunFinished({ ...okRow(clock),
+      degraded: ['accept_uncertain'] }, http);
+    expect(alerter.incident(SCENARIO)).toBe('degraded');
+    alerter.onRunFinished(okRow(clock), http);
+    expect(alerter.incident(SCENARIO)).toBe('ok');
+    expect(history.oldestUnsentAlert()).toBeUndefined();
+    expect((await alerter.flush(SIGNAL)).sent).toBe(0);
+    expect(bot.requests).toHaveLength(0);
+  });
+
+  it('does not acknowledge or discard the old notify queue', async () => {
+    const database = await tempDatabase();
+
+    cleanups.push(async () => database.remove());
+    const direct = await setup({ database: database.path });
+
+    direct.alerter.onRunFinished(failedRow(direct.clock), NO_RESULT);
+    await direct.alerter.stop();
+    const { alerter, history } = await setup({ database: database.path,
+      metrics: true });
+
+    expect(alerter.incident(SCENARIO)).toBe('failing');
+    expect((await alerter.flush(SIGNAL)).sent).toBe(0);
+    expect(history.oldestUnsentAlert()).toBe(START.toISOString());
+    await alerter.stop();
+    const restored = await setup({ database: database.path });
+
+    expect((await restored.alerter.flush(SIGNAL)).sent).toBe(1);
+    expect(messages(restored.bot)).toEqual([expect.stringContaining('<b>FAILED</b>')]);
+    expect(restored.history.oldestUnsentAlert()).toBeUndefined();
+  });
+
+  it('can send only RECOVERED after rolling back to notify during an open incident', async () => {
+    const database = await tempDatabase();
+
+    cleanups.push(async () => database.remove());
+    const first = await setup({ database: database.path,
+      metrics: true });
+
+    first.alerter.onRunFinished(failedRow(first.clock), NO_RESULT);
+    await first.alerter.stop();
+    const { alerter, clock, history, bot } = await setup({ database: database.path });
+
+    expect(alerter.onRunFinished(failedRow(clock), NO_RESULT)).toBeUndefined();
+    expect(history.oldestUnsentAlert()).toBeUndefined();
+    expect(alerter.onRunFinished(okRow(clock), NO_RESULT)).toBe('recovered');
+    await alerter.flush(SIGNAL);
+    expect(messages(bot)).toEqual([expect.stringContaining('<b>RECOVERED</b>')]);
+  });
+
+  it('publishes new and restored scenarios independently when SQLite fails after startup', async () => {
+    const database = await tempDatabase();
+
+    cleanups.push(async () => database.remove());
+    const scenarios = ['check-notification', SCENARIO] as const;
+    const options = { database: database.path,
+      metrics: true,
+      scenarios };
+    const first = await setup(options);
+
+    first.alerter.onRunFinished(okRow(first.clock), NO_RESULT);
+    await first.alerter.stop();
+    const send = vi.fn<typeof sendNotify>();
+    const { alerter, db, clock, history, logger } = await setup({ ...options,
+      send });
+    const registry = new Registry();
+    const denied: number[] = [];
+
+    registerIncidentMetrics(registry, scenarios, alerter);
+    db.setAuthorizer((action, table) => {
+      if (table === 'alert_state') {
+        denied.push(action);
+
+        return constants.SQLITE_DENY;
+      }
+
+      return constants.SQLITE_OK;
+    });
+    for (const scenario of scenarios) {
+      alerter.onRunFinished(failedRow(clock, { scenario }), NO_RESULT);
+    }
+
+    const text = await registry.metrics();
+
+    for (const scenario of scenarios) {
+      expect.soft(text).toContain(`hawk_e2e_incident_level{scenario="${scenario}"} 2`);
+    }
+    expect(text).toContain('hawk_e2e_alert_storage_failing 1');
+    expect(denied).not.toContain(constants.SQLITE_READ);
+    expect(denied).toContain(constants.SQLITE_INSERT);
+    db.setAuthorizer(null);
+    expect((await alerter.flush(SIGNAL)).sent).toBe(0);
+    expect(await registry.metrics()).toContain('hawk_e2e_alert_storage_failing 0');
+    for (const scenario of scenarios) {
+      expect(history.alertState(scenario)?.state).toBe('failing');
+    }
+    expect(history.oldestUnsentAlert()).toBeUndefined();
+    expect(logger.lines.some(line => line.msg === 'alert')).toBe(false);
+    expect(send).not.toHaveBeenCalled();
+  });
+
+  it('honors the probe threshold and keeps the decision in memory during a failed save', async () => {
+    const probe = 'endpoints-probe';
+    const registry = new Registry();
+    const { alerter, clock, history } = await setup({ metrics: true,
+      scenarios: [probe],
+      probeThreshold: 3 });
+    const save = vi.spyOn(history, 'saveAlert').mockImplementation(() => {
+      throw new Error('locked');
+    });
+
+    registerIncidentMetrics(registry, [probe], alerter);
+    for (const sequence of [1, 2, 3]) {
+      alerter.onRunFinished(failedRow(clock, { scenario: probe,
+        sequence,
+        failedStage: 'garage_availability',
+        errorClass: 'garage_unavailable' }), NO_RESULT);
+      expect(alerter.incident(probe)).toBe(sequence === 3 ? 'failing' : 'ok');
+    }
+
+    expect(alerter.health('active').storageFailing).toBe(true);
+    expect(history.alertState(probe)).toBeUndefined();
+    expect(await registry.metrics()).toContain(`hawk_e2e_incident_level{scenario="${probe}"} 2`);
+    expect(await registry.metrics()).toContain('hawk_e2e_alert_storage_failing 1');
+    save.mockRestore();
+    expect((await alerter.flush(SIGNAL)).sent).toBe(0);
+    expect(history.alertState(probe)?.state).toBe('failing');
+    expect(await registry.metrics()).toContain('hawk_e2e_alert_storage_failing 0');
+    expect(await registry.metrics()).toContain(`hawk_e2e_incident_level{scenario="${probe}"} 2`);
+  });
+});
 
 describe('alerter: degraded', () => {
   it('an ok run with an unconfirmed accept after an ok run sends DEGRADED naming the code', async () => {
@@ -1138,6 +1297,66 @@ describe('alerter: one alert for an outage of Hawk', () => {
       updatedAt: clock.wallTime().toISOString(),
       ...overrides };
   }
+
+  it('exports only the leader of a shared outage in metrics mode', async () => {
+    const { alerter, clock } = await setup({ scenarios: SCENARIO_NAMES,
+      metrics: true,
+      probeThreshold: 1 });
+
+    alerter.onRunFinished(down(clock, PROBE), NO_RESULT);
+    alerter.onRunFinished(down(clock, SCENARIO), NO_RESULT);
+    expect(alerter.incident(PROBE)).toBe('failing');
+    expect(alerter.incident(SCENARIO)).toBe('ok');
+  });
+
+  it('does not restore a disabled leader or let it suppress the next failure', async () => {
+    const database = await tempDatabase();
+
+    cleanups.push(async () => database.remove());
+    const first = await setup({ database: database.path,
+      scenarios: [SCENARIO, PROBE],
+      metrics: true,
+      probeThreshold: 1 });
+
+    first.alerter.onRunFinished(down(first.clock, SCENARIO), NO_RESULT);
+    first.alerter.onRunFinished(down(first.clock, PROBE), NO_RESULT);
+    await first.alerter.stop();
+    const { alerter, clock, history } = await setup({ database: database.path,
+      scenarios: [PROBE],
+      metrics: true,
+      probeThreshold: 1 });
+
+    expect(alerter.incident(SCENARIO)).toBe('ok');
+    expect(history.alertState(SCENARIO)?.state).toBe('failing');
+    expect(alerter.incident(PROBE)).toBe('ok');
+    alerter.onRunFinished(down(clock, PROBE), NO_RESULT);
+    expect(alerter.incident(PROBE)).toBe('failing');
+  });
+
+  it('keeps the cached leader of a shared outage when SQLite becomes unavailable', async () => {
+    const { alerter, clock, history } = await setup({ scenarios: [SCENARIO, PROBE],
+      metrics: true,
+      probeThreshold: 1 });
+    const locked = (): never => {
+      throw new Error('locked');
+    };
+
+    alerter.onRunFinished(up(clock, SCENARIO), NO_RESULT);
+    alerter.onRunFinished(down(clock, PROBE), NO_RESULT);
+    const read = vi.spyOn(history, 'alertStates').mockImplementation(locked);
+    const save = vi.spyOn(history, 'saveAlert').mockImplementation(locked);
+
+    alerter.onRunFinished(down(clock, SCENARIO), NO_RESULT);
+    expect(alerter.incident(PROBE)).toBe('failing');
+    expect(alerter.incident(SCENARIO)).toBe('ok');
+    expect(alerter.storageFailing()).toBe(true);
+    read.mockRestore();
+    save.mockRestore();
+    await alerter.flush(SIGNAL);
+    expect(alerter.storageFailing()).toBe(false);
+    expect(history.alertState(SCENARIO)).toMatchObject({ state: 'failing',
+      announced: false });
+  });
 
   it('an hourly scenario that fails first announces itself, then the frequent one announces again', async () => {
     const { alerter, clock } = await setup({ scenarios: SCENARIO_NAMES,

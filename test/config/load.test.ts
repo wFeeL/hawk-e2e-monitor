@@ -105,6 +105,7 @@ describe('loadConfig', () => {
         tunnelReadyTimeoutMs: 120_000,
         databasePath: 'data/monitor.db',
         retentionDays: 30,
+        alertDelivery: 'notify',
         alertAfterFailures: 1,
         alertRetryMs: 60_000,
         sweepIntervalMs: 3_600_000,
