@@ -20,6 +20,14 @@ function messagesOf(overrides: Record<string, string | undefined>, variable: str
 }
 
 describe('monitoring configuration', () => {
+  it('keeps direct delivery by default and rejects ambiguous or unknown delivery modes', () => {
+    expect(expectOk(loadConfig(validEnv())).config.monitoring.alertDelivery).toBe('notify');
+    expect(expectOk(loadConfig(validEnv({ ALERT_DELIVERY: 'metrics' }))).config.monitoring.alertDelivery).toBe('metrics');
+    expect(messagesOf({ ALERT_DELIVERY: 'other' }, 'ALERT_DELIVERY')).toHaveLength(1);
+    expect(messagesOf({ ALERT_DELIVERY: 'metrics',
+      ALERT_NOTIFY_URL: 'https://notify.example.test/u/abc' }, 'ALERT_NOTIFY_URL')).toHaveLength(1);
+  });
+
   it('uses the default monitoring settings', () => {
     const { monitoring } = expectOk(loadConfig(validEnv({ ...NOTIFICATION_ENV,
       SCENARIOS: undefined }))).config;
@@ -32,6 +40,7 @@ describe('monitoring configuration', () => {
       tunnelReadyTimeoutMs: 120_000,
       databasePath: 'data/monitor.db',
       retentionDays: 30,
+      alertDelivery: 'notify',
       alertAfterFailures: 1,
       alertRetryMs: 60_000,
       sweepIntervalMs: 3_600_000,

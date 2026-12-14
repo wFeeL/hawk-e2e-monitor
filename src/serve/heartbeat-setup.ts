@@ -49,7 +49,7 @@ export function createServeHeartbeat(setup: HeartbeatSetup): Heartbeat | undefin
     httpTimeoutMs: config.httpTimeoutMs,
     intervalMs: heartbeat.intervalMs,
     reasonToSkip: () => heartbeatReason({ scheduler: scheduler.health(),
-      alerts: alerter.health(),
+      alerts: alerter.health('active'),
       scenarios: config.monitoring.scenarios,
       lastVerdictAt: scenario => scheduler.lastVerdictAt(scenario),
       freshnessMs: (scenario) => {

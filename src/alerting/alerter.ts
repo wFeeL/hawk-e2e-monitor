@@ -6,7 +6,7 @@ import type { Logger } from '../log/logger.js';
 import type { ScenarioName } from '../scenarios/names.js';
 import type { History } from '../storage/history.js';
 import { HttpStatus } from '../net/http-status.js';
-import type { AlertMessage, AlertStateRow, OutboxRow } from '../storage/types.js';
+import type { AlertLevelState, AlertMessage, AlertStateRow, OutboxRow } from '../storage/types.js';
 import type { RunRow } from '../storage/types.js';
 import type { Clock } from '../time/clock.js';
 import { sendNotify } from './notify.js';
@@ -87,6 +87,17 @@ export interface AlerterHealth {
 /** Turns finished runs into alerts and delivers them. */
 export interface Alerter {
   /**
+   * Reads the current incident for central delivery without querying SQLite.
+   * @param scenario Enabled scenario.
+   * @returns Announced level, or ok when there is no independent incident.
+   */
+  incident(scenario: ScenarioName): AlertLevelState;
+  /**
+   * Checks the cached storage status without blocking a scrape on SQLite.
+   * @returns Whether a storage call failed or a write or decision is pending.
+   */
+  storageFailing(): boolean;
+  /**
    * Decides what a finished run means for the alert state and queues the message; never throws.
    * When the storage fails the transition stays in memory and the message can go out directly.
    * @param row Finished run.
@@ -109,9 +120,10 @@ export interface Alerter {
   stop(): Promise<void>;
   /**
    * Reads the health figures.
+   * @param scope Count all queued alerts by default, or only active ones for readiness and heartbeat.
    * @returns Backlog age, rejections in a row and the storage flag.
    */
-  health(): AlerterHealth;
+  health(scope?: 'active' | 'all'): AlerterHealth;
   /**
    * Counts failed storage calls.
    * @returns Number since the start.
@@ -137,6 +149,7 @@ export function createAlerter(deps: AlerterDeps): Alerter {
   const { history, logger, clock, redact, config } = deps;
   const send = deps.send ?? sendNotify;
   const { monitoring } = config;
+  const metricsOnly = monitoring.alertDelivery === 'metrics';
   const stopper = new AbortController();
   // The last state per scenario keeps decisions right while the storage is down.
   const memory = new Map<ScenarioName, AlertStateRow>();
@@ -153,6 +166,21 @@ export function createAlerter(deps: AlerterDeps): Alerter {
   let storageFailures = 0;
   const pendingWrites: PendingWrite[] = [];
   const pendingRuns: PendingRun[] = [];
+
+  // Restore before the first scrape. A read error must not publish a recovery.
+  if (metricsOnly) {
+    for (const state of history.alertStates()) {
+      if (monitoring.scenarios.includes(state.scenario)) {
+        memory.set(state.scenario, state);
+      }
+    }
+  }
+
+  const incident: Alerter['incident'] = (scenario) => {
+    const state = memory.get(scenario);
+
+    return state?.announced === true ? state.state : 'ok';
+  };
 
   const nowIso = (): string => clock.wallTime().toISOString();
   // A health probe only reads; it raises the flag but is not a failed write, so it stays out of the counter.
@@ -189,7 +217,9 @@ export function createAlerter(deps: AlerterDeps): Alerter {
    */
   const leadersOf = (scenario: ScenarioName): AlertStateRow[] => {
     try {
-      const states = new Map(history.alertStates().map(state => [state.scenario, state]));
+      // Metrics mode already loaded the enabled states under the serve lease.
+      const stored = metricsOnly ? [] : history.alertStates();
+      const states = new Map(stored.map(state => [state.scenario, state]));
 
       for (const [name, state] of memory) {
         states.set(name, state);
@@ -280,7 +310,7 @@ export function createAlerter(deps: AlerterDeps): Alerter {
   };
 
   const sendAfterStorageFailure = (scenario: ScenarioName, error: unknown): void => {
-    if (stopper.signal.aborted) {
+    if (metricsOnly || stopper.signal.aborted) {
       return;
     }
 
@@ -449,6 +479,12 @@ export function createAlerter(deps: AlerterDeps): Alerter {
   const deliver = async (signal: AbortSignal): Promise<FlushResult> => {
     const result = { sent: 0,
       failed: 0 };
+
+    // Outbox rows belong to notify. A scrape cannot acknowledge them.
+    if (metricsOnly) {
+      return result;
+    }
+
     const now = nowIso();
     const rows = history.unsentAlerts(FLUSH_BATCH);
 
@@ -582,7 +618,7 @@ export function createAlerter(deps: AlerterDeps): Alerter {
     const { state, kind } = shareEpisode(previous, first, row, heldBack || outage ? leadersOf(row.scenario) : []);
 
     if (state !== previous) {
-      const message = kind === undefined
+      const message = metricsOnly || kind === undefined
         ? undefined
         : { text: textOf(kind, { kind,
             instanceId: config.instanceId,
@@ -620,7 +656,8 @@ export function createAlerter(deps: AlerterDeps): Alerter {
       let previous: AlertStateRow | undefined;
 
       try {
-        previous = memory.get(row.scenario) ?? history.alertState(row.scenario);
+        // Metrics mode loaded the full snapshot, so a missing entry means a new scenario.
+        previous = memory.get(row.scenario) ?? (metricsOnly ? undefined : history.alertState(row.scenario));
       } catch (error) {
         storageFailed(error, 'read');
         sendAfterStorageFailure(row.scenario, error);
@@ -760,21 +797,23 @@ export function createAlerter(deps: AlerterDeps): Alerter {
     return stopping;
   };
 
-  const health: Alerter['health'] = () => {
+  const hasPendingStorage = (): boolean => pendingRuns.length > 0 || pendingWrites.length > 0 || delivered.size > 0;
+  const isStorageFailing = (): boolean => storageFailing || hasPendingStorage();
+  const health: Alerter['health'] = (scope = 'all') => {
     let oldest = oldestPending();
     const now = nowIso();
-    const hasPendingStorage = pendingRuns.length > 0 || pendingWrites.length > 0 || delivered.size > 0;
 
     try {
       const stored = history.oldestUnsentAlert();
+      const includeOutbox = !metricsOnly || scope === 'all';
 
-      if (stored !== undefined && (oldest === undefined || stored < oldest)) {
+      if (includeOutbox && stored !== undefined && (oldest === undefined || stored < oldest)) {
         oldest = stored;
       }
 
       // The outbox probe cannot verify the storage operation that is still pending.
       // The notice flag stays: only a real save ends the episode, so a second notice never goes out within it.
-      if (storageFailing && !hasPendingStorage) {
+      if (storageFailing && !hasPendingStorage()) {
         history.probeAlertStorage(now);
         storageFailing = false;
       }
@@ -784,10 +823,12 @@ export function createAlerter(deps: AlerterDeps): Alerter {
 
     return { backlogAgeMs: oldest === undefined ? null : Date.parse(now) - Date.parse(oldest),
       rejectedInRow,
-      storageFailing: storageFailing || hasPendingStorage };
+      storageFailing: isStorageFailing() };
   };
 
   return {
+    incident,
+    storageFailing: isStorageFailing,
     onRunFinished,
     flush,
     start,

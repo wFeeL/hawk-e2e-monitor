@@ -1,5 +1,6 @@
 import perfHooks from 'node:perf_hooks';
 import { Counter, Gauge, Histogram, Registry, collectDefaultMetrics } from 'prom-client';
+import type { Alerter } from '../alerting/alerter.js';
 import { TRANSPORTS } from '../clients/collector.js';
 import { DEGRADED_CODES, STAGE_NAMES, STAGE_STATUSES } from '../engine/result.js';
 import type { RunResult } from '../engine/result.js';
@@ -15,6 +16,9 @@ import type { RunRow } from '../storage/types.js';
 import { MS_PER_SECOND } from '../time/units.js';
 
 const PREFIX = 'hawk_e2e_';
+const INCIDENT_LEVEL = { ok: 0,
+  degraded: 1,
+  failing: 2 } as const;
 const NO_STAGE = 'none';
 const DEGRADED_STATUS = 0.5;
 const RUN_STATUSES = ['ok', 'failed', 'aborted', 'monitor_abort', 'skipped'] as const;
@@ -160,6 +164,30 @@ function collectWithStoppers(registry: Registry): Array<() => void> {
   }
 
   return stoppers;
+}
+
+/**
+ * Registers the decisions of the alerter, including those retried between runs.
+ * @param registry Registry exposed on the internal server.
+ * @param scenarios Enabled scenarios only.
+ * @param alerter Current incident and storage state.
+ */
+export function registerIncidentMetrics(registry: Registry, scenarios: readonly ScenarioName[], alerter: Pick<Alerter, 'incident' | 'storageFailing'>): void {
+  new Gauge({ name: `${PREFIX}incident_level`,
+    help: 'Announced incident: 0 none, 1 degraded, 2 failing.',
+    labelNames: ['scenario'],
+    registers: [registry],
+    collect() {
+      for (const scenario of scenarios) {
+        this.set({ scenario }, INCIDENT_LEVEL[alerter.incident(scenario)]);
+      }
+    } });
+  new Gauge({ name: `${PREFIX}alert_storage_failing`,
+    help: '1 while alert storage is failing or decisions are pending.',
+    registers: [registry],
+    collect() {
+      this.set(Number(alerter.storageFailing()));
+    } });
 }
 
 /**

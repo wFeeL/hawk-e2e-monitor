@@ -326,6 +326,7 @@ export const ENV_SHAPE = {
   DATABASE_PATH: pub(z.string().min(1)
     .default(DEFAULT_DATABASE_PATH)),
   HISTORY_RETENTION_DAYS: pub(intRange(DEFAULT_RETENTION_DAYS, 1, MAX_RETENTION_DAYS)),
+  ALERT_DELIVERY: pub(z.enum(['notify', 'metrics']).default('notify')),
   // The URL carries the chat token, so the variable is not registered as public.
   ALERT_NOTIFY_URL: z.url({ protocol: /^https$/,
     message: 'must be an https URL' }).superRefine(rejectBlockedPort)
@@ -561,6 +562,12 @@ function checkCombinations(env: z.output<typeof baseSchema>, ctx: z.RefinementCt
 
   if (!URL.canParse(env.HAWK_API_URL) || numbers.some(name => typeof env[name] !== 'number') || !Array.isArray(env.RETRY_DELAYS_MS)) {
     return;
+  }
+
+  if (env.ALERT_DELIVERY === 'metrics' && env.ALERT_NOTIFY_URL !== undefined) {
+    ctx.addIssue({ code: 'custom',
+      path: ['ALERT_NOTIFY_URL'],
+      message: 'must be unset when ALERT_DELIVERY is metrics' });
   }
 
   if (env.ALERT_NOTIFY_URL !== undefined && env.TELEGRAM_NOTIFY_URL !== undefined

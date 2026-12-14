@@ -28,7 +28,7 @@ import { systemClock } from '../time/clock.js';
 import type { Clock } from '../time/clock.js';
 import { scenarioSettings } from '../config/scenario.js';
 import { SCENARIO_NAMES } from '../scenarios/names.js';
-import { createMetrics } from '../metrics/metrics.js';
+import { createMetrics, registerIncidentMetrics } from '../metrics/metrics.js';
 import { SERVICE_VERSION } from '../version.js';
 import { createServeHeartbeat } from './heartbeat-setup.js';
 import { leaseRenewer } from './lease-keeper.js';
@@ -365,6 +365,16 @@ export async function startServe(deps: ServeDeps): Promise<ServeHandle> {
     }
 
     metrics.initialize(history, monitoring.scenarios, scenario => scenarioSettings(config, scenario).intervalMs);
+    if (monitoring.alertDelivery === 'metrics') {
+      registerIncidentMetrics(metrics.registry, monitoring.scenarios, alerter);
+      const age = alerter.health().backlogAgeMs;
+
+      if (age !== null) {
+        logger.warn('pending notify messages remain in SQLite while ALERT_DELIVERY is metrics');
+        metrics.setAlertBacklog(age / MS_PER_SECOND);
+      }
+    }
+
     workers.push(every(clock, ALERT_BACKLOG_METRIC_MS, background.signal, () => {
       metrics.setAlertBacklog((alerter.health().backlogAgeMs ?? 0) / MS_PER_SECOND);
     }, (error) => {
@@ -419,7 +429,7 @@ export async function startServe(deps: ServeDeps): Promise<ServeHandle> {
       ...built.readiness,
       { name: 'alerts',
         run: async () => {
-          const age = alerter.health().backlogAgeMs;
+          const age = alerter.health('active').backlogAgeMs;
 
           return Promise.resolve(age === null || age <= ALERT_BACKLOG_LIMIT_MS);
         } },

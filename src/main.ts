@@ -63,7 +63,9 @@ async function serve(config: Config, env: ParsedEnv): Promise<number> {
   logger.info('events sent per 30 days', { eventsSentPer30Days: Math.round(eventsSentPer30Days(config)),
     note: 'the quota ignores events that cleanup removes; the rate limits of the plan apply' });
 
-  if (config.monitoring.alertNotifyUrl === undefined) {
+  if (config.monitoring.alertDelivery === 'metrics') {
+    logger.info('alerts require an external rule evaluating hawk_e2e_incident_level on /metrics');
+  } else if (config.monitoring.alertNotifyUrl === undefined) {
     logger.warn('ALERT_NOTIFY_URL is not set: alerts are written to the log and not delivered');
   }
 
